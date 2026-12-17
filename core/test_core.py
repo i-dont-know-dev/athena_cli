@@ -1,0 +1,148 @@
+"""Тесты ядра: протокол, роутер, реестр, загрузчик моделей, цикл агента."""
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.loader import discover_models  # noqa: E402
+from core.loop import Agent, build_registry  # noqa: E402
+from core.protocol import error, make_request, normalize, ok  # noqa: E402
+from core.registry import Registry, load_modules  # noqa: E402
+from core.router import Router  # noqa: E402
+
+
+def test_protocol_shapes():
+    assert make_request("math", "2+2") == {"module": "math", "input": "2+2"}
+    assert ok(8) == {"ok": True, "result": "8", "error": None}
+    assert error("беда") == {"ok": False, "result": None, "error": "беда"}
+
+
+def test_protocol_normalize_accepts_loose_modules():
+    assert normalize({"result": "5"}) == {"ok": True, "result": "5", "error": None}
+    assert normalize({"ok": False, "error": "x"})["ok"] is False
+    assert normalize("не словарь")["ok"] is False
+
+
+def test_router_catches_module_exceptions_and_missing_modules():
+    registry = Registry()
+
+    def broken(_text):
+        raise ZeroDivisionError("бум")
+
+    registry.register("broken", broken)
+    router = Router(registry)
+
+    bad = router.call("broken", "x")
+    assert bad["ok"] is False and "бум" in bad["error"]
+
+    missing = router.call("nope", "x")
+    assert missing["ok"] is False and "не найден" in missing["error"]
+
+    registry.register("loose", lambda text: {"result": text.upper()})
+    assert router.call("loose", "abc")["result"] == "ABC"
+
+
+def _make_module(folder: Path, name: str, result: str):
+    """Создаёт минимальный модуль в папке."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "manifest.json").write_text(
+        json.dumps({"name": name, "version": "0.0.1"}), encoding="utf-8"
+    )
+    (folder / "module.py").write_text(
+        f'def run(input_text):\n    return {{"ok": True, "result": "{result}", "error": None}}\n',
+        encoding="utf-8",
+    )
+
+
+def test_load_modules_skips_broken_and_registers_good(tmp_path):
+    _make_module(tmp_path / "good", "good", "ок")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "manifest.json").write_text('{"name": "broken"}', encoding="utf-8")
+    (broken / "module.py").write_text("raise RuntimeError('сломан при импорте')\n", encoding="utf-8")
+    (tmp_path / "no_manifest").mkdir()
+
+    registry = Registry()
+    load_modules(registry, tmp_path)
+    assert registry.names() == ["good"]
+    assert registry.get("good")["run"]("x")["result"] == "ок"
+
+
+def test_build_registry_common_modules_present():
+    registry = build_registry()
+    assert "math" in registry.names()
+    assert registry.get("math")["origin"] == "common"
+
+
+def test_model_modules_override_common(tmp_path):
+    # Подменяем общий math модулем модели — должен победить модуль модели.
+    model_dir = tmp_path / "my_model"
+    _make_module(model_dir / "modules" / "math", "math", "от модели")
+    (model_dir / "model.json").write_text(
+        json.dumps({"name": "my_model", "entry": "brain.py", "type": "rules"}), encoding="utf-8"
+    )
+    (model_dir / "brain.py").write_text(
+        'def think(state):\n'
+        '    if state["results"]:\n'
+        '        return {"final": state["results"][-1]["response"]["result"]}\n'
+        '    return {"call": "math", "input": state["input"]}\n',
+        encoding="utf-8",
+    )
+    models = discover_models(tmp_path)
+    model = models["my_model"]
+    registry = build_registry(model)
+    assert registry.names() == ["math"]
+    assert registry.get("math")["origin"] == "model"
+    assert registry.get("math")["run"]("x")["result"] == "от модели"
+    agent = Agent(models_dir=tmp_path, active_model="my_model")
+    assert agent.ask("что-нибудь")["final"] == "от модели"
+
+
+def test_broken_model_is_skipped(tmp_path):
+    broken = tmp_path / "broken_model"
+    broken.mkdir()
+    (broken / "model.json").write_text("{не json", encoding="utf-8")
+    # Синтаксическая ошибка в brain.py тоже не должна ронять загрузку.
+    (tmp_path / "bad_brain").mkdir()
+    (tmp_path / "bad_brain" / "model.json").write_text(
+        json.dumps({"name": "bad_brain", "entry": "brain.py"}), encoding="utf-8"
+    )
+    (tmp_path / "bad_brain" / "brain.py").write_text("def think(state):\n    return (\n", encoding="utf-8")
+    assert discover_models(tmp_path) == {}
+
+
+def test_repo_models_load_and_switch(tmp_path):
+    agent = Agent(active_model="rules_v0", max_steps=10)
+    assert agent.model is not None
+    assert "rules_v0" in agent.models
+    assert agent.ask("реши x+3=11")["final"] == "x=8"
+    assert agent.ask("сколько будет 2+2")["final"] == "4"
+    assert agent.ask("расскажи анекдот")["final"].startswith("Пока я умею только считать")
+    assert agent.ask("производная x^2")["final"] == "2*x"
+    assert agent.set_model("нет_такой") is False
+    assert agent.model.name == "rules_v0"
+
+
+def test_loop_respects_step_limit():
+    class LoopingModel:
+        name = "loop"
+
+        def think(self, _state):
+            return {"call": "math", "input": "1+1"}
+
+    agent = Agent(active_model="rules_v0", max_steps=3)
+    agent.model = LoopingModel()
+    outcome = agent.ask("крутись")
+    assert outcome["steps"] == 3
+    assert "Лимит шагов" in outcome["final"]
+    assert len(outcome["trace"]) == 3
+
+
+def test_loop_reports_module_error_to_brain():
+    outcome = Agent(active_model="rules_v0").ask("реши 1/0")
+    assert outcome["steps"] == 2
+    assert outcome["final"].startswith("Не получилось")

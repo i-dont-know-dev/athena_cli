@@ -1,0 +1,7 @@
+{
+  "name": "rules_v0",
+  "version": "0.1.0",
+  "description": "Мозг-заглушка на правилах: отправляет математические запросы в модуль math.",
+  "entry": "brain.py",
+  "type": "rules"
+}
