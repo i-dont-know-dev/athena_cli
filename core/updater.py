@@ -30,13 +30,20 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from core import safety
-from core.log import log_event
+from core.log import log_event as _log_event
+
+log_event = _log_event  # тесты могут подменить updater.log_event
 
 ROOT = Path(__file__).resolve().parent.parent
 
 TIMEOUT = 10
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
 KEEP_BACKUPS = 3
+# Сколько файлов показывать в каждом списке плана (полный список — в лог).
+PLAN_MAX_ITEMS = 5
+# Сколько упавших тестов показывать в консоли (остальные — в лог).
+MAX_SHOWN_FAILURES = 5
+TESTS_LOG = Path("data") / "logs" / "update_tests.log"
 
 DEFAULT_UPDATE = {
     "repo": "i-dont-know-dev/athena_cli",
@@ -340,8 +347,17 @@ def _is_protected(rel: str) -> bool:
     return not parts or parts[0] in PROTECTED
 
 
+def _brief_list(items: list, max_items: int = PLAN_MAX_ITEMS) -> str:
+    """Первые max_items имён, дальше «и ещё N» (полный список пишется в лог)."""
+    if not items:
+        return "—"
+    shown = ", ".join(items[:max_items])
+    rest = len(items) - max_items
+    return f"{shown} и ещё {rest}" if rest > 0 else shown
+
+
 def format_plan(old_sha, new_sha, message: str, plan: dict) -> str:
-    """Текст для показа человеку перед установкой обновления."""
+    """Текст для показа человеку перед установкой обновления (кратко)."""
     first_line = (message or "").strip().splitlines()[0] if (message or "").strip() else "(без сообщения)"
     lines = [
         "Доступно обновление Athena:",
@@ -351,11 +367,21 @@ def format_plan(old_sha, new_sha, message: str, plan: dict) -> str:
     ]
     for title, key in (("новые", "new"), ("изменённые", "changed"), ("удалённые", "deleted")):
         items = plan.get(key, [])
-        lines.append(f"  {title} файлы ({len(items)}): " + (", ".join(items) if items else "—"))
+        lines.append(f"  {title} файлы ({len(items)}): {_brief_list(items)}")
     self_changed = [rel for rel in plan.get("new", []) + plan.get("changed", []) if rel in SELF_FILES]
     if self_changed:
         lines.append("  run.py / core/updater.py будут применены при следующем запуске (*.new).")
     return "\n".join(lines)
+
+
+def log_plan(old_sha, new_sha, plan: dict) -> None:
+    """Полные списки файлов плана — в лог (в консоли показываем только первые 5)."""
+    log_event(
+        f"updater: план {_short(old_sha)} -> {_short(new_sha)}: "
+        f"новые ({len(plan.get('new', []))}): {', '.join(plan.get('new', [])) or '—'}; "
+        f"изменённые ({len(plan.get('changed', []))}): {', '.join(plan.get('changed', [])) or '—'}; "
+        f"удалённые ({len(plan.get('deleted', []))}): {', '.join(plan.get('deleted', [])) or '—'}"
+    )
 
 
 # ---------- бэкап, установка, откат ----------
@@ -466,17 +492,84 @@ def rollback(root, backup_dir, plan: dict) -> None:
 
 # ---------- зависимости и тесты ----------
 
+# Итоговая строка pytest: «3 failed, 2 passed in 0.01s», «42 passed in 0.1s»,
+# «1 error in 0.05s», «no tests ran in 0.01s».
+PYTEST_SUMMARY = re.compile(
+    r"^(?:=+ )?(?:.*\b)?(\d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|deselected|warnings?)"
+    r"|no tests ran)\b.* in [\d.]+s\b"
+)
+PYTEST_COUNT = re.compile(r"(\d+) (passed|failed|errors?)")
+
+
+def _parse_pytest_output(output: str) -> dict:
+    """Достаёт из вывода pytest итоги и список упавших тестов с причиной."""
+    passed = failed = 0
+    for line in reversed(output.splitlines()):
+        stripped = line.strip()
+        if not PYTEST_SUMMARY.match(stripped):
+            continue
+        for count, kind in PYTEST_COUNT.findall(stripped):
+            if kind == "passed":
+                passed += int(count)
+            else:
+                failed += int(count)
+        break
+
+    failed_tests = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("FAILED ", "ERROR ")):
+            continue
+        rest = stripped.split(" ", 1)[1]
+        if " - " in rest:
+            name, reason = rest.split(" - ", 1)
+        else:
+            name, reason = rest, ""
+        failed_tests.append((name.strip(), " ".join(reason.split())))
+    return {"passed": passed, "failed": failed, "failed_tests": failed_tests}
+
+
 def _run_pytest(root) -> int:
-    """python -m pytest -x -q в корне проекта."""
+    """python -m pytest -q --tb=line: в консоль — короткая сводка, полный вывод — в лог."""
+    root = Path(root)
     process = subprocess.run(
-        [sys.executable, "-m", "pytest", "-x", "-q"],
-        cwd=str(root), capture_output=True, text=True,
+        # data/backups/ и .venv/ пропускаем: в бэкапах лежат копии тестов,
+        # и pytest падал бы на дублирующихся модулях (import file mismatch).
+        [sys.executable, "-m", "pytest", "-q", "--tb=line",
+         "--ignore=data/backups", "--ignore=.venv"],
+        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
-    output = (process.stdout or "").strip()
-    if output:
-        print(output)
-    if process.returncode != 0 and (process.stderr or "").strip():
-        print(process.stderr.strip())
+    parts = [(process.stdout or "").strip(), (process.stderr or "").strip()]
+    output = "\n".join(part for part in parts if part)
+
+    # Полный вывод pytest — в data/logs/update_tests.log.
+    log_path = root / TESTS_LOG
+    saved = True
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(output + "\n", encoding="utf-8")
+    except OSError:
+        saved = False
+
+    summary = _parse_pytest_output(output)
+    if process.returncode == 0:
+        print(f"Проверка тестов: OK ({summary['passed']} passed)")
+        return 0
+
+    print(f"Проверка тестов: ПРОВАЛ ({summary['failed']} failed)")
+    failing = summary["failed_tests"]
+    if failing:
+        # Только имена упавших тестов (не больше 5) и одна строка с причиной каждого.
+        for name, reason in failing[:MAX_SHOWN_FAILURES]:
+            print(f"  - {name}: {reason}" if reason else f"  - {name}")
+        rest = len(failing) - MAX_SHOWN_FAILURES
+        if rest > 0:
+            print(f"  ... и ещё {rest}")
+    else:
+        # pytest не дошёл до списка тестов (например, упал при запуске) — показываем хвост.
+        for line in [l for l in output.splitlines() if l.strip()][-3:]:
+            print(f"  {line}")
+    print(f"Полный вывод: {TESTS_LOG.as_posix()}" if saved else "Не удалось записать лог тестов.")
     return process.returncode
 
 
@@ -560,6 +653,7 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
             return {"status": "failed", "error": str(exc)}
 
         plan = build_plan(root, archive_files)
+        log_plan(old_sha, new_sha, plan)  # полный список файлов — в лог
         print(format_plan(old_sha, new_sha, latest["message"], plan))
 
         if not auto and not confirm(f"обновить Athena до {_short(new_sha)}"):

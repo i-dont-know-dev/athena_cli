@@ -157,12 +157,14 @@ def test_unknown_action_and_empty_input(sandbox):
         "workspace/../../etc/passwd",
         "C:\\Windows",
         "c:/Windows/System32",
+        "C:\\Windows\\System32\\cmd.exe",
         "/etc/passwd",
         "\\\\server\\share\\x",
         "//server/share/x",
     ],
 )
 def test_safe_path_blocks_escape(sandbox, bad_path):
+    # Проверяем только тип исключения: текст ошибки зависит от ОС.
     with pytest.raises(SandboxError):
         safe_path(bad_path)
 
@@ -186,7 +188,50 @@ def test_module_blocks_escape(sandbox, asked, command):
     asked.answer = True  # даже с подтверждением выход запрещён
     response = run(command)
     assert response["ok"] is False
-    assert "workspace" in response["error"] or "запрещ" in response["error"] or "диск" in response["error"]
+    assert response["error"]  # текст зависит от ОС, важен сам отказ
+
+
+def test_full_path_inside_workspace_is_allowed(sandbox):
+    """Полный путь, который лежит внутри workspace/, разрешён на любой ОС."""
+    target = sandbox / "sub" / "a.txt"
+    assert safe_path(str(target)) == target
+    assert safe_path(str(sandbox)) == sandbox
+
+
+def test_full_path_outside_workspace_is_blocked(sandbox):
+    """Полный путь вне workspace/ блокируется на любой ОС."""
+    outside = sandbox.parent / "outside.txt"
+    with pytest.raises(SandboxError):
+        safe_path(str(outside))
+    with pytest.raises(SandboxError):
+        safe_path(str(sandbox.parent))
+
+
+def test_windows_style_abs_path_inside_and_outside(sandbox):
+    """Путь с диском: внутри workspace можно, C:\\Windows — нельзя (логика _check_prefix)."""
+    from core import safety
+
+    inside = r"C:\Users\user\athena\workspace\a.txt"
+    outside = r"C:\Windows\System32\cmd.exe"
+    if safety.IS_WINDOWS:
+        # На Windows ранняя проверка диска не срабатывает: решает resolve().
+        safety._check_prefix(inside, inside)  # не должно бросить
+        safety._check_prefix(outside, outside)  # тоже не бросает — решит resolve()
+        with pytest.raises(SandboxError):
+            safe_path(outside)
+    else:
+        # На не-Windows путь с диском отсекается сразу.
+        with pytest.raises(SandboxError):
+            safe_path(inside)
+        with pytest.raises(SandboxError):
+            safe_path(outside)
+        # А симуляция Windows-режима: шаблон диска не мешает ранней проверке.
+        old = safety.IS_WINDOWS
+        safety.IS_WINDOWS = True
+        try:
+            safety._check_prefix(inside, inside)
+        finally:
+            safety.IS_WINDOWS = old
 
 
 def test_safe_path_inside_and_normalization(sandbox):

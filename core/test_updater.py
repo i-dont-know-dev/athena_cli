@@ -870,3 +870,129 @@ def test_branch_with_spaces_and_special_chars_is_encoded():
 
 def test_commits_url_keeps_repo_slash():
     assert updater.commits_url(REPO, "main") == f"https://api.github.com/repos/{REPO}/commits/main"
+
+
+# ---------- 19. тихий вывод: план и проверка тестов ----------
+
+def test_brief_list_limits_to_five_and_counts_rest():
+    assert updater._brief_list([]) == "—"
+    assert updater._brief_list(["a", "b"]) == "a, b"
+    assert updater._brief_list(["a", "b", "c", "d", "e"]) == "a, b, c, d, e"
+    assert updater._brief_list(["a", "b", "c", "d", "e", "f", "g"]) == "a, b, c, d, e и ещё 2"
+
+
+def test_format_plan_shows_max_five_files_per_list():
+    plan = {
+        "new": [f"new{i}.py" for i in range(8)],
+        "changed": [f"chg{i}.py" for i in range(6)],
+        "deleted": [f"del{i}.py" for i in range(3)],
+        "skipped_protected": [],
+    }
+    text = updater.format_plan(OLD_SHA, NEW_SHA, "Коммит", plan)
+
+    assert "новые файлы (8): new0.py, new1.py, new2.py, new3.py, new4.py и ещё 3" in text
+    assert "изменённые файлы (6): chg0.py, chg1.py, chg2.py, chg3.py, chg4.py и ещё 1" in text
+    assert "удалённые файлы (3): del0.py, del1.py, del2.py" in text
+    assert "new5.py" not in text and "chg5.py" not in text  # дальше 5 не показываем
+
+
+def test_plan_console_shows_five_and_full_list_goes_to_log(tmp_path, monkeypatch, capsys):
+    """В консоли в каждом списке не больше 5 файлов, полный список — в лог."""
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    for i in range(7):
+        new_files[f"modules/extra/mod{i}.py"] = f"# {i}\n"
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+    events = []
+    monkeypatch.setattr(updater, "log_event", lambda msg: events.append(msg))
+
+    updater.check_and_update(root=project, confirm_func=_answers(False), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert "новые файлы (7): modules/extra/mod0.py, modules/extra/mod1.py, " \
+           "modules/extra/mod2.py, modules/extra/mod3.py, modules/extra/mod4.py и ещё 2" in out
+    assert "mod5.py" not in out and "mod6.py" not in out  # в консоли — только 5
+    assert any("mod6.py" in msg for msg in events)  # полный список ушёл в лог
+
+
+def test_log_plan_writes_all_files_to_log(tmp_path, monkeypatch):
+    events = []
+    monkeypatch.setattr(updater, "log_event", lambda msg: events.append(msg))
+    plan = {"new": [f"new{i}.py" for i in range(9)], "changed": ["a.py"], "deleted": ["b.py"]}
+    updater.log_plan(OLD_SHA, NEW_SHA, plan)
+    assert len(events) == 1
+    for i in range(9):
+        assert f"new{i}.py" in events[0]
+
+
+def test_parse_pytest_output_variants():
+    ok = updater._parse_pytest_output("....................................\n42 passed in 0.10s\n")
+    assert ok["passed"] == 42 and ok["failed"] == 0 and ok["failed_tests"] == []
+
+    bad = updater._parse_pytest_output(
+        "F..F\n"
+        "FAILED test_a.py::test_x - assert 1 == 2\n"
+        "FAILED test_a.py::test_y - ValueError: сломалось\n"
+        "2 failed, 5 passed in 0.20s\n"
+    )
+    assert bad["passed"] == 5 and bad["failed"] == 2
+    assert bad["failed_tests"] == [("test_a.py::test_x", "assert 1 == 2"),
+                                   ("test_a.py::test_y", "ValueError: сломалось")]
+
+    errors = updater._parse_pytest_output("ERROR test_a.py\n1 error in 0.05s\n")
+    assert errors["failed"] == 1
+
+
+def test_run_pytest_quiet_ok(tmp_path, capsys):
+    (tmp_path / "test_ok.py").write_text("def test_one():\n    assert 1 == 1\n\ndef test_two():\n    assert 2 == 2\n", encoding="utf-8")
+
+    code = updater._run_pytest(tmp_path)
+
+    out = capsys.readouterr().out.strip()
+    assert code == 0
+    assert out == "Проверка тестов: OK (2 passed)"  # ровно одна строка
+    log_text = (tmp_path / "data" / "logs" / "update_tests.log").read_text(encoding="utf-8")
+    assert "2 passed" in log_text  # полный вывод pytest — в логе
+
+
+def test_run_pytest_quiet_fail_shows_only_names_and_reasons(tmp_path, capsys):
+    body = "def test_ok():\n    assert 1 == 1\n\n"
+    for i in range(6):
+        body += f"def test_bad{i}():\n    assert {i} == -1\n\n"
+    (tmp_path / "test_many.py").write_text(body, encoding="utf-8")
+
+    code = updater._run_pytest(tmp_path)
+
+    assert code != 0
+    out = capsys.readouterr().out
+    lines = [l for l in out.splitlines() if l.strip()]
+    assert lines[0] == "Проверка тестов: ПРОВАЛ (6 failed)"
+    shown = [l for l in lines if l.startswith("  - ")]
+    assert len(shown) == 5  # максимум 5 имён
+    assert all(":" in l for l in shown)  # и одна строка с причиной каждого
+    assert any("test_bad0" in l for l in shown)
+    assert "и ещё 1" in out
+    assert "test_bad5" not in out  # шестой не показываем
+    # Полного вывода pytest в консоли нет.
+    assert "FAILURES" not in out and "short test summary" not in out
+    # Полный вывод — в файле лога, путь показан.
+    assert "data/logs/update_tests.log" in out
+    log_text = (tmp_path / "data" / "logs" / "update_tests.log").read_text(encoding="utf-8")
+    assert "test_bad5" in log_text and "6 failed" in log_text
+
+
+def test_update_flow_prints_one_line_test_result(tmp_path, monkeypatch, capsys):
+    """Полный цикл обновления: в консоли «Проверка тестов: OK (N passed)»."""
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(_base_files()))
+    (project / "test_smoke.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True))
+
+    out = capsys.readouterr().out
+    assert result["status"] == "updated"
+    assert "Проверка тестов: OK (1 passed)" in out
+    assert "Проверка тестов: ПРОВАЛ" not in out
+    assert (project / "data" / "logs" / "update_tests.log").is_file()
+    # В плане не больше 5 файлов в списке: список изменённых в фикстуре короткий.
+    assert "изменённые файлы" in out
