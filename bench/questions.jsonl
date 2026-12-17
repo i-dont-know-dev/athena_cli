@@ -28,3 +28,7 @@
 {"question": "вычисли 2^3+1", "expected": "9"}
 {"question": "производная 5*x^4", "expected": "20*x^3"}
 {"question": "реши x-7=0", "expected": "x=7"}
+{"question": "реши x=3; x+5-6", "expected": "2"}
+{"question": "реши x+5-6, где x=3", "expected": "2"}
+{"question": "реши x=3 x+5-6", "expected": "2"}
+{"question": "сколько будет X+5-6, где x=3", "expected": "2"}

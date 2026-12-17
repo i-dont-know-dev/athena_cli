@@ -73,6 +73,38 @@ def test_derivatives(query, expected):
     assert response["result"] == expected
 
 
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("x=3; x+5-6", "2"),
+        ("x+5-6, где x=3", "2"),
+        ("x=3 x+5-6", "2"),
+        ("X=3; X+5-6", "2"),
+        ("x+5-6, где X=3", "2"),
+        ("X+5-6, где x=3", "2"),
+    ],
+)
+def test_substitution(query, expected):
+    response = run(query)
+    assert response["ok"] is True
+    assert response["result"] == expected
+
+
+def test_space_is_not_implicit_multiplication():
+    # «2 x» больше не умножение: без явной формы 2x это ошибка ввода.
+    response = run("2 x")
+    assert response["ok"] is False
+    # Явная форма 2x работает.
+    assert run("2x")["result"] == "2*x"
+
+
+def test_upper_x_behaves_like_lower_x():
+    # Регистр X/x не различается: X приводится к x.
+    assert run("X+3=11")["result"] == "x=8"
+    assert run("x+3=11")["result"] == "x=8"
+    assert run("diff X^2")["result"] == "2*x"
+
+
 def test_errors_are_returned_by_protocol():
     for bad in ("", "   ", "1/0", "__import__('os')", "x+"):
         response = run(bad)
