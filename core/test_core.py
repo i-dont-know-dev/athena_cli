@@ -1,6 +1,7 @@
 """Тесты ядра: протокол, роутер, реестр, загрузчик моделей, цикл агента."""
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -175,3 +176,29 @@ def test_brain_routes_file_commands_to_files_module(tmp_path, monkeypatch):
 
     # Математика по-прежнему работает.
     assert agent.ask("реши x+3=11")["final"] == "x=8"
+
+
+def test_md_and_json_have_no_escaping_artifacts():
+    """В *.md, *.json и *.jsonl нет артефактов экранирования: «\\_» и «\\\\»."""
+    bad = []
+    for pattern in ("**/*.md", "**/*.json", "**/*.jsonl"):
+        for path in ROOT.glob(pattern):
+            rel = path.relative_to(ROOT).as_posix()
+            # не смотрим в служебные/игнорируемые папки
+            if rel.startswith((".venv/", ".git/", "workspace/")) or "__pycache__" in rel:
+                continue
+            data = path.read_bytes()
+            if b"\\_" in data:
+                bad.append(f"{rel}: найдено экранированное подчёркивание (обратный слэш + _)")
+            # Четыре и больше слэшей подряд — признак многократного экранирования.
+            if re.search(rb"\\{4,}", data) or b"\\\\" in data:
+                bad.append(f"{rel}: найдено два и более обратных слэша подряд")
+    assert bad == [], "артефакты экранирования: " + "; ".join(bad)
+
+
+def test_readme_is_clean_and_has_no_double_backslashes():
+    """README.md не содержит «\\_» и «\\\\» и содержит обычные пути с «_»."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "\\_" not in text
+    assert "\\\\" not in text
+    assert "run_bench.py" in text  # путь с обычным подчёркиванием на месте

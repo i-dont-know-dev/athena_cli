@@ -1156,3 +1156,59 @@ def test_readme_a_to_b_with_crlf(tmp_path, monkeypatch, new_content):
     assert on_disk == new_content  # байт-в-байт, включая CRLF
     assert (project / "README.md").read_text(encoding="utf-8").startswith("B")
     assert b"B" in on_disk and on_disk != b"A"
+
+
+# ---------- 24. установленные файлы байт в байт равны архиву (включая "_" и "\\") ----------
+
+def test_installed_files_are_byte_identical_to_archive(tmp_path, monkeypatch):
+    """После установки каждый файл на диске байт в байт равен содержимому архива.
+
+    Специально проверяем имена и содержимое с "_" и "\\": никакого экранирования
+    (замены "_" на "\\_" или размножения слэшей) при установке быть не должно.
+    """
+    project = _make_project(tmp_path)
+    tricky = {
+        "docs/run_bench_notes.md": "# запуск\n`python bench/run_bench.py`\n`C:\\Users\\тест\\workspace`\n",
+        "docs/underscore_file_name.md": "a_b_c __init__ run_bench.py\n",
+        "core/config_win.py": 'PATH = "C:\\\\Users\\\\me\\\\athena"\nNAME = "run_bench"\n',
+        "docs/windows_single.md": "путь: C:\\Users\\me\\workspace\\a_b.txt\n",
+        "modules/win_paths/manifest.json": '{"name": "win_paths", "desc": "пути C:\\\\Windows и a_b"}\n',
+        "docs/trailing.md": "хвост с подчёркиванием: data_logs_file_\n",
+    }
+    new_files = dict(_base_files())
+    new_files.update(tricky)
+    archive_bytes = {rel: text.encode("utf-8") for rel, text in new_files.items()}
+
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    for rel, expected in archive_bytes.items():
+        # run.py и core/updater.py по правилам кладутся как *.new до следующего запуска.
+        path = project / rel
+        if rel in updater.SELF_FILES:
+            path = path.with_name(path.name + ".new")
+        on_disk = path.read_bytes()
+        assert on_disk == expected, f"файл {rel} отличается от архива"
+    # В установленных .md нет артефактов экранирования: «\_» и «\\».
+    for rel in tricky:
+        if rel.endswith(".md"):
+            data = (project / rel).read_bytes()
+            assert b"\\_" not in data, f"{rel}: появилось экранированное подчёркивание"
+            assert b"\\\\" not in data, f"{rel}: размножились слэши"
+    # README из архива тоже не изменился ни на байт.
+    assert (project / "README.md").read_bytes() == archive_bytes["README.md"]
+
+
+def test_apply_plan_does_not_escape_underscores_or_backslashes(tmp_path):
+    """apply_plan пишет ровно те байты, что в архиве: '_' и '\\' не экранируются."""
+    project = _make_project(tmp_path)
+    content = "bench/run_bench.py\nC:\\Users\\me\\a_b.txt\n"
+    archive_files = {"docs/note.md": content.encode("utf-8")}
+    plan = {"new": ["docs/note.md"], "changed": [], "deleted": [], "skipped_protected": []}
+
+    installed = updater.apply_plan(project, archive_files, plan)
+
+    assert installed == ["docs/note.md"]
+    assert (project / "docs" / "note.md").read_bytes() == content.encode("utf-8")
+    assert updater.verify_installed(project, archive_files, installed) == 1
