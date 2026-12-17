@@ -237,31 +237,49 @@ def test_no_network_does_not_crash(tmp_path, monkeypatch, capsys):
 
     assert result["status"] == "skipped"
     assert "нет сети" in result["error"]
-    assert "текущую версию" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    # Различаем «не удалось проверить» и «обновлений нет»; показываем полный URL.
+    assert out.startswith("Не удалось проверить обновления")
+    assert "Обновлений нет" not in out
+    expected_url = f"https://api.github.com/repos/{REPO}/commits/arena%2Fe1d6918f-athena-cli"
+    assert expected_url in out
+    assert expected_url in result["error"]
     # Файлы и version.json не тронуты.
     assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
 
 
-def test_http_404_does_not_crash(tmp_path, monkeypatch):
+def test_http_404_does_not_crash(tmp_path, monkeypatch, capsys):
     project = _make_project(tmp_path)
-    error = HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
+    url = updater.commits_url(REPO, BRANCH)
+    body = json.dumps({"message": "Not Found", "status": "404"}).encode("utf-8")
+    error = HTTPError(url, 404, "Not Found", {}, io.BytesIO(body))
     _install_fake_network(monkeypatch, api_error=error)
 
     result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
 
     assert result["status"] == "skipped"
     assert "404" in result["error"]
+    out = capsys.readouterr().out
+    # Формат: «Не удалось проверить обновления: HTTP 404 для <полный URL> ...»
+    assert f"Не удалось проверить обновления: HTTP 404 для {url}" in out
+    assert "Not Found" in out  # текст ответа GitHub (поле message из JSON)
+    assert "Обновлений нет" not in out
     assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
 
 
-def test_api_rate_limit_403_does_not_crash(tmp_path, monkeypatch):
+def test_api_rate_limit_403_does_not_crash(tmp_path, monkeypatch, capsys):
     project = _make_project(tmp_path)
-    error = HTTPError("https://api.github.com/x", 403, "rate limit", {}, None)
+    url = updater.commits_url(REPO, BRANCH)
+    body = json.dumps({"message": "API rate limit exceeded"}).encode("utf-8")
+    error = HTTPError(url, 403, "rate limit", {}, io.BytesIO(body))
     _install_fake_network(monkeypatch, api_error=error)
 
     result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
     assert result["status"] == "skipped"
     assert "403" in result["error"]
+    out = capsys.readouterr().out
+    assert f"Не удалось проверить обновления: HTTP 403 для {url}" in out
+    assert "API rate limit exceeded" in out
 
 
 # ---------- 6. zip-slip ----------
@@ -734,3 +752,121 @@ def test_archive_both_urls_404_fails_cleanly(tmp_path, monkeypatch):
     assert result["status"] == "failed"
     assert "404" in result["error"]
     assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+
+
+# ---------- 18. сообщения об ошибках проверки обновлений ----------
+
+def _api_url(branch=BRANCH):
+    return updater.commits_url(REPO, branch)
+
+
+def test_message_no_update_differs_from_check_failed(tmp_path, monkeypatch, capsys):
+    """sha совпал -> «Обновлений нет.», это не ошибка."""
+    project = _make_project(tmp_path, sha=NEW_SHA)
+    _install_fake_network(monkeypatch, sha=NEW_SHA)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert result["status"] == "no_update"
+    assert "Обновлений нет." in out
+    assert "Не удалось проверить обновления" not in out
+
+
+def test_check_failed_message_contains_url_code_and_github_message(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    url = _api_url()
+    body = json.dumps({"message": "No commit found for SHA: " + BRANCH}).encode("utf-8")
+    error = HTTPError(url, 422, "Unprocessable Entity", {}, io.BytesIO(body))
+    _install_fake_network(monkeypatch, api_error=error)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert result["status"] == "skipped"
+    assert "Обновлений нет" not in out
+    assert out.startswith("Не удалось проверить обновления: HTTP 422 для ")
+    assert url in out
+    assert f"No commit found for SHA: {BRANCH}" in out
+    assert "Запускаю текущую версию" in out
+
+
+def test_error_body_without_json_is_still_shown(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    url = _api_url()
+    error = HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"Not Found"))
+    _install_fake_network(monkeypatch, api_error=error)
+
+    updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert f"HTTP 404 для {url}" in out
+    assert "Not Found" in out  # тело без JSON тоже показываем
+
+
+def test_error_without_body_has_no_trailing_noise(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    url = _api_url()
+    error = HTTPError(url, 500, "Server Error", {}, None)
+    _install_fake_network(monkeypatch, api_error=error)
+
+    updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    first_line = capsys.readouterr().out.splitlines()[0]
+    assert first_line.startswith(f"Не удалось проверить обновления: HTTP 500 для {url}")
+    assert not first_line.rstrip().endswith(":")
+
+
+def test_fetch_latest_error_text_format(monkeypatch):
+    url = _api_url()
+    error = HTTPError(url, 403, "Forbidden", {}, io.BytesIO(json.dumps({"message": "API rate limit exceeded"}).encode()))
+    monkeypatch.setattr(updater, "urlopen", lambda request, timeout=None: (_ for _ in ()).throw(error))
+
+    with pytest.raises(updater.UpdateError) as info:
+        updater.fetch_latest(REPO, BRANCH)
+
+    text = str(info.value)
+    assert text == f"HTTP 403 для {url}: API rate limit exceeded"
+
+
+def test_branch_with_slash_is_percent_encoded_in_request(tmp_path, monkeypatch):
+    """Ветка с «/» кодируется в URL запроса (одним сегментом пути)."""
+    project = _make_project(tmp_path)  # версия совпадёт с ответом -> архив не качаем
+    seen = {}
+
+    class Reply(io.BytesIO):
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    def fake_urlopen(request, timeout=None):
+        seen["url"] = request.full_url
+        seen["timeout"] = timeout
+        seen["accept"] = dict(request.header_items()).get("Accept")
+        return Reply(json.dumps({"sha": OLD_SHA, "commit": {"message": "m"}}).encode())
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "no_update"
+    assert seen["url"] == f"https://api.github.com/repos/{REPO}/commits/arena%2Fe1d6918f-athena-cli"
+    assert "arena/" not in seen["url"]
+    assert seen["accept"] == "application/vnd.github+json"
+    assert seen["timeout"] == 10
+
+
+def test_branch_with_spaces_and_special_chars_is_encoded():
+    url = updater.commits_url(REPO, "feature/my branch#1?x=1")
+    assert url.startswith(f"https://api.github.com/repos/{REPO}/commits/")
+    tail = url.rsplit("/", 1)[1]
+    assert "/" not in tail and " " not in tail and "#" not in tail and "?" not in tail
+    assert tail == "feature%2Fmy%20branch%231%3Fx%3D1"
+
+
+def test_commits_url_keeps_repo_slash():
+    assert updater.commits_url(REPO, "main") == f"https://api.github.com/repos/{REPO}/commits/main"

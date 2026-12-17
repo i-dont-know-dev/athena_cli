@@ -26,6 +26,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from core import safety
@@ -111,9 +112,42 @@ def write_version(root, sha) -> None:
 
 # ---------- сеть ----------
 
+def commits_url(repo: str, branch: str) -> str:
+    """URL проверки версии. Имя ветки кодируется целиком: «/» -> %2F, пробелы и т.п."""
+    return f"https://api.github.com/repos/{repo}/commits/{quote(str(branch), safe='')}"
+
+
+def _error_body(exc: HTTPError) -> str:
+    """Текст ответа GitHub (поле message из JSON, иначе сырой текст)."""
+    try:
+        raw = exc.read()
+    except Exception:  # noqa: BLE001 — тела может не быть
+        return ""
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict) and data.get("message"):
+            return str(data["message"]).strip()
+    except ValueError:
+        pass
+    return " ".join(text.split())[:200]
+
+
+def _http_error_text(exc: HTTPError, url: str) -> str:
+    """«HTTP 404 для <url>: сообщение GitHub» — код, полный URL и ответ GitHub."""
+    body = _error_body(exc)
+    text = f"HTTP {exc.code} для {url}"
+    return f"{text}: {body}" if body else text
+
+
 def fetch_latest(repo: str, branch: str) -> dict:
-    """GET .../commits/{branch}: возвращает {'sha', 'message'} или бросает UpdateError."""
-    url = f"https://api.github.com/repos/{repo}/commits/{branch}"
+    """GET .../commits/{branch}: возвращает {'sha', 'message'} или бросает UpdateError.
+
+    В тексте ошибки всегда есть полный URL запроса, код ответа и сообщение GitHub.
+    """
+    url = commits_url(repo, branch)
     request = Request(url, headers={
         "Accept": "application/vnd.github+json",
         "User-Agent": "athena-updater",
@@ -122,15 +156,16 @@ def fetch_latest(repo: str, branch: str) -> dict:
         with urlopen(request, timeout=TIMEOUT) as response:
             raw = response.read()
     except HTTPError as exc:
-        raise UpdateError(f"GitHub ответил HTTP {exc.code}") from exc
+        raise UpdateError(_http_error_text(exc, url)) from exc
     except (URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(f"нет связи с GitHub: {exc}") from exc
+        reason = getattr(exc, "reason", None) or exc
+        raise UpdateError(f"ошибка сети для {url}: {reason}") from exc
     try:
         data = json.loads(raw.decode("utf-8"))
         sha = str(data["sha"])
         message = str(((data.get("commit") or {}).get("message")) or "")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise UpdateError("GitHub вернул непонятный ответ") from exc
+        raise UpdateError(f"GitHub вернул непонятный ответ для {url}") from exc
     return {"sha": sha, "message": message}
 
 
@@ -178,12 +213,13 @@ def download_archive(repo: str, sha: str, dest_dir, max_bytes=MAX_ARCHIVE_BYTES)
             return target
         except HTTPError as exc:
             # 404 на основном URL (например, приватный репозиторий) — пробуем запасной.
-            last_error = UpdateError(f"не удалось скачать архив: HTTP {exc.code}")
+            last_error = UpdateError(f"не удалось скачать архив: {_http_error_text(exc, url)}")
             if exc.code == 404:
                 continue
             raise last_error from exc
         except (URLError, TimeoutError) as exc:
-            raise UpdateError(f"не удалось скачать архив: {exc}") from exc
+            reason = getattr(exc, "reason", None) or exc
+            raise UpdateError(f"не удалось скачать архив: ошибка сети для {url}: {reason}") from exc
         except OSError as exc:
             raise UpdateError(f"не удалось сохранить архив: {exc}") from exc
     raise last_error or UpdateError("не удалось скачать архив")
@@ -491,8 +527,9 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
     try:
         latest = fetch_latest(repo, branch)
     except UpdateError as exc:
-        log_event(f"updater: проверка обновлений не удалась: {exc}")
-        print(f"Проверка обновлений не удалась ({exc}). Запускаю текущую версию.")
+        # Ошибка проверки — это не «обновлений нет»: показываем URL, код и ответ GitHub.
+        log_event(f"updater: не удалось проверить обновления: {exc}")
+        print(f"Не удалось проверить обновления: {exc}. Запускаю текущую версию.")
         return {"status": "skipped", "error": str(exc)}
 
     new_sha = latest["sha"]
