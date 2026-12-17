@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 workspace/
 data/logs/
+data/backups/
+data/version.json
 data/memory/*
 !data/memory/.gitkeep
 *.log

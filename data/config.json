@@ -1,4 +1,8 @@
 {
   "active_model": "rules_v0",
-  "max_steps": 10
+  "max_steps": 10,
+  "update": {
+    "repo": "i-dont-know-dev/athena_cli",
+    "branch": "arena/e1d6918f-athena-cli"
+  }
 }

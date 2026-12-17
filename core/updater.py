@@ -1,0 +1,556 @@
+"""Автообновление Athena из GitHub. Только стандартная библиотека.
+
+Порядок работы check_and_update():
+  1) узнать sha ветки через GitHub API и сравнить с data/version.json;
+  2) скачать архив по sha (лимит 50 МБ) во временную папку;
+  3) показать план (sha, коммит, новые/изменённые/удалённые файлы), спросить confirm();
+  4) сделать бэкап кода в data/backups/<старый_sha>/;
+  5) установить файлы; run.py и core/updater.py кладутся как *.new на следующий запуск;
+  6) если менялся requirements.txt — предложить pip install -r requirements.txt;
+  7) прогнать python -m pytest -x -q: упало -> откат из бэкапа, version.json не трогаем;
+  8) прошло -> обновить data/version.json.
+
+Защищённые пути (PROTECTED) не перезаписываются и не удаляются никогда.
+Любая сетевая ошибка не роняет Athena: пишем в лог и запускаем как есть.
+"""
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from core import safety
+from core.log import log_event
+
+ROOT = Path(__file__).resolve().parent.parent
+
+TIMEOUT = 10
+MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
+KEEP_BACKUPS = 3
+
+DEFAULT_UPDATE = {
+    "repo": "i-dont-know-dev/athena_cli",
+    "branch": "arena/e1d6918f-athena-cli",
+}
+
+# Эти папки никогда не перезаписываются и не удаляются обновлением.
+PROTECTED = ("data", "workspace", ".venv", ".git")
+# В models/ защищено всё, чего нет в новом архиве (свои модели пользователя).
+MODELS_DIR = "models"
+# run.py и core/updater.py не заменяем во время работы: кладём рядом как *.new.
+SELF_FILES = ("run.py", "core/updater.py")
+
+# Файлы кода проекта, которые вообще рассматриваются как «файлы версии».
+ROOT_FILES = ("athena.py", "run.py", "README.md", "requirements.txt", ".gitignore")
+SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache"}
+SKIP_SUFFIXES = (".pyc", ".pyo", ".new")
+
+DRIVE = re.compile(r"^[A-Za-z]:")
+
+
+class UpdateError(Exception):
+    """Ошибка обновления: печатаем, пишем в лог, запускаем Athena как есть."""
+
+
+def _short(sha) -> str:
+    return str(sha)[:7] if sha and sha != "unknown" else "неизвестна"
+
+
+def _mb(limit: int) -> str:
+    return f"{limit / (1024 * 1024):g}"
+
+
+# ---------- настройки и version.json ----------
+
+def load_settings(root=ROOT) -> dict:
+    """Читает repo и branch из data/config.json (секция update)."""
+    settings = dict(DEFAULT_UPDATE)
+    try:
+        data = json.loads((Path(root) / "data" / "config.json").read_text(encoding="utf-8"))
+        section = data.get("update") if isinstance(data, dict) else None
+        if isinstance(section, dict):
+            if section.get("repo"):
+                settings["repo"] = str(section["repo"])
+            if section.get("branch"):
+                settings["branch"] = str(section["branch"])
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def read_version(root=ROOT):
+    """Читает data/version.json. Возвращает (версия или None, текст ошибки или None)."""
+    path = Path(root) / "data" / "version.json"
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not str(data.get("sha") or "").strip():
+            raise ValueError("нет поля sha")
+        return {"sha": str(data["sha"]), "updated_at": str(data.get("updated_at", ""))}, None
+    except (OSError, ValueError) as exc:
+        return None, f"data/version.json повреждён ({exc})"
+
+
+def write_version(root, sha) -> None:
+    """Записывает data/version.json с новым sha и временем обновления."""
+    path = Path(root) / "data" / "version.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"sha": str(sha), "updated_at": datetime.now().isoformat(timespec="seconds")}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+# ---------- сеть ----------
+
+def fetch_latest(repo: str, branch: str) -> dict:
+    """GET .../commits/{branch}: возвращает {'sha', 'message'} или бросает UpdateError."""
+    url = f"https://api.github.com/repos/{repo}/commits/{branch}"
+    request = Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "athena-updater",
+    })
+    try:
+        with urlopen(request, timeout=TIMEOUT) as response:
+            raw = response.read()
+    except HTTPError as exc:
+        raise UpdateError(f"GitHub ответил HTTP {exc.code}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise UpdateError(f"нет связи с GitHub: {exc}") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        sha = str(data["sha"])
+        message = str(((data.get("commit") or {}).get("message")) or "")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise UpdateError("GitHub вернул непонятный ответ") from exc
+    return {"sha": sha, "message": message}
+
+
+def _content_length(response):
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    value = headers.get("Content-Length")
+    try:
+        return int(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def download_archive(repo: str, sha: str, dest_dir, max_bytes=MAX_ARCHIVE_BYTES) -> Path:
+    """Скачивает https://github.com/{repo}/archive/{sha}.zip с лимитом размера."""
+    url = f"https://github.com/{repo}/archive/{sha}.zip"
+    request = Request(url, headers={"User-Agent": "athena-updater"})
+    target = Path(dest_dir) / f"{sha}.zip"
+    too_big = UpdateError(f"архив больше лимита {_mb(max_bytes)} МБ")
+    try:
+        with urlopen(request, timeout=TIMEOUT) as response:
+            length = _content_length(response)
+            if length is not None and length > max_bytes:
+                raise too_big
+            total = 0
+            with target.open("wb") as fh:
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise too_big
+                    fh.write(chunk)
+    except HTTPError as exc:
+        raise UpdateError(f"не удалось скачать архив: HTTP {exc.code}") from exc
+    except (URLError, TimeoutError) as exc:
+        raise UpdateError(f"не удалось скачать архив: {exc}") from exc
+    except OSError as exc:
+        raise UpdateError(f"не удалось сохранить архив: {exc}") from exc
+    return target
+
+
+# ---------- архив и план ----------
+
+def _member_parts(raw_name: str) -> list:
+    """Разбирает имя файла из zip; любой выход за корень проекта — UpdateError."""
+    name = raw_name.replace("\\", "/")
+    if "\x00" in name:
+        raise UpdateError(f"недопустимый путь в архиве: {raw_name!r}")
+    if name.startswith("/") or DRIVE.match(name):
+        raise UpdateError(f"путь в архиве выходит за корень проекта: {raw_name!r}")
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        raise UpdateError(f"путь в архиве выходит за корень проекта: {raw_name!r}")
+    return parts
+
+
+def read_archive(zip_path, max_bytes=MAX_ARCHIVE_BYTES) -> dict:
+    """Читает zip в память: {путь в проекте: bytes}. Защита от zip-slip."""
+    try:
+        archive = zipfile.ZipFile(zip_path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise UpdateError(f"архив повреждён: {exc}") from exc
+
+    files = {}
+    total = 0
+    with archive:
+        parsed = []
+        for info in archive.infolist():
+            parts = _member_parts(info.filename)
+            if parts:
+                parsed.append((info, parts))
+
+        # GitHub кладёт всё в одну верхнюю папку вида repo-sha/ — убираем её.
+        first_parts = {parts[0] for _, parts in parsed}
+        files_only = [parts for info, parts in parsed if not info.is_dir()]
+        strip_top = len(first_parts) == 1 and bool(files_only) and all(len(p) > 1 for p in files_only)
+
+        for info, parts in parsed:
+            if info.is_dir():
+                continue
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                continue  # симлинки из архива не распаковываем
+            rel_parts = parts[1:] if strip_top else parts
+            if not rel_parts:
+                continue
+            rel = "/".join(rel_parts)
+            total += info.file_size
+            if total > max_bytes:
+                raise UpdateError(f"архив больше лимита {_mb(max_bytes)} МБ")
+            try:
+                files[rel] = archive.read(info)
+            except Exception as exc:  # noqa: BLE001 — битые данные в zip
+                raise UpdateError(f"архив повреждён: {exc}") from exc
+    return files
+
+
+def list_project_files(root=ROOT) -> dict:
+    """Файлы кода проекта на диске: {относительный путь: Path}."""
+    root = Path(root)
+    files = {}
+    for name in ROOT_FILES:
+        path = root / name
+        if path.is_file():
+            files[name] = path
+    for top in sorted(root.iterdir()):
+        if not top.is_dir() or top.name in PROTECTED or top.name in SKIP_DIR_NAMES:
+            continue
+        if top.name.startswith("."):
+            continue
+        for path in sorted(top.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if any(part in SKIP_DIR_NAMES for part in rel.parts):
+                continue
+            if path.name.endswith(SKIP_SUFFIXES):
+                continue
+            files[rel.as_posix()] = path
+    return files
+
+
+def build_plan(root: Path, archive_files: dict) -> dict:
+    """Сравнивает архив с диском: новые, изменённые, удалённые файлы."""
+    root = Path(root)
+    plan = {"new": [], "changed": [], "deleted": [], "skipped_protected": []}
+    for rel in sorted(archive_files):
+        if _is_protected(rel):
+            plan["skipped_protected"].append(rel)
+            continue
+        path = root / rel
+        if not path.is_file():
+            plan["new"].append(rel)
+            continue
+        try:
+            same = path.read_bytes() == archive_files[rel]
+        except OSError:
+            same = False
+        if not same:
+            plan["changed"].append(rel)
+
+    for rel in sorted(list_project_files(root)):
+        if rel in archive_files or _is_protected(rel):
+            continue
+        # Свои модели пользователя (которых нет в новом архиве) не удаляем.
+        if rel.split("/", 1)[0] == MODELS_DIR:
+            continue
+        plan["deleted"].append(rel)
+    return plan
+
+
+def _is_protected(rel: str) -> bool:
+    parts = Path(rel).parts
+    return not parts or parts[0] in PROTECTED
+
+
+def format_plan(old_sha, new_sha, message: str, plan: dict) -> str:
+    """Текст для показа человеку перед установкой обновления."""
+    first_line = (message or "").strip().splitlines()[0] if (message or "").strip() else "(без сообщения)"
+    lines = [
+        "Доступно обновление Athena:",
+        f"  старая версия: {_short(old_sha)}",
+        f"  новая версия:  {_short(new_sha)}",
+        f"  коммит: {first_line}",
+    ]
+    for title, key in (("новые", "new"), ("изменённые", "changed"), ("удалённые", "deleted")):
+        items = plan.get(key, [])
+        lines.append(f"  {title} файлы ({len(items)}): " + (", ".join(items) if items else "—"))
+    self_changed = [rel for rel in plan.get("new", []) + plan.get("changed", []) if rel in SELF_FILES]
+    if self_changed:
+        lines.append("  run.py / core/updater.py будут применены при следующем запуске (*.new).")
+    return "\n".join(lines)
+
+
+# ---------- бэкап, установка, откат ----------
+
+def _unique_dir(path: Path) -> Path:
+    if not path.exists():
+        return path
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}-{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
+def prune_backups(root, keep=KEEP_BACKUPS, protect=None) -> list:
+    """Оставляет последние keep бэкапов в data/backups/, старые удаляет."""
+    backups_root = Path(root) / "data" / "backups"
+    if not backups_root.is_dir():
+        return []
+    dirs = [p for p in backups_root.iterdir() if p.is_dir()]
+    dirs.sort(key=lambda p: (p.stat().st_mtime_ns, p.name))
+    removed = []
+    while len(dirs) > keep:
+        victim = None
+        for candidate in dirs:
+            if protect is None or candidate != Path(protect):
+                victim = candidate
+                break
+        if victim is None:
+            break
+        dirs.remove(victim)
+        shutil.rmtree(victim, ignore_errors=True)
+        removed.append(victim.name)
+    return removed
+
+
+def make_backup(root, old_sha, plan: dict) -> Path:
+    """Копирует изменяемые и удаляемые файлы в data/backups/<старый_sha>/."""
+    root = Path(root)
+    name = str(old_sha) if old_sha and old_sha != "unknown" else "unknown"
+    backup_dir = _unique_dir(root / "data" / "backups" / name)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for rel in list(plan.get("changed", [])) + list(plan.get("deleted", [])):
+        source = root / rel
+        if source.is_file():
+            target = backup_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+    prune_backups(root, protect=backup_dir)
+    return backup_dir
+
+
+def _remove_empty_parents(folder: Path, root: Path) -> None:
+    """Убирает опустевшие папки после удаления файлов (не выше корня)."""
+    folder = folder.resolve()
+    root = root.resolve()
+    while folder != root and folder.is_relative_to(root) and folder.parent != folder:
+        try:
+            folder.rmdir()
+        except OSError:
+            break
+        folder = folder.parent
+
+
+def apply_plan(root, archive_files: dict, plan: dict) -> list:
+    """Копирует новые/изменённые файлы и удаляет лишние. Возвращает список записанных."""
+    root = Path(root)
+    written = []
+    for rel in plan.get("new", []) + plan.get("changed", []):
+        target = root / rel
+        if rel in SELF_FILES:
+            # Работающие run.py и core/updater.py не трогаем: кладём *.new.
+            target = target.with_name(target.name + ".new")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(archive_files[rel])
+        written.append(rel)
+    for rel in plan.get("deleted", []):
+        target = root / rel
+        if target.is_file():
+            target.unlink()
+        _remove_empty_parents(target.parent, root)
+    return written
+
+
+def rollback(root, backup_dir, plan: dict) -> None:
+    """Откатывает установку: убирает новые файлы, возвращает старые из бэкапа."""
+    root = Path(root)
+    for rel in plan.get("new", []) + plan.get("changed", []):
+        if rel in SELF_FILES:
+            target = root / rel
+            target.with_name(target.name + ".new").unlink(missing_ok=True)
+    for rel in plan.get("new", []):
+        if rel in SELF_FILES:
+            continue
+        target = root / rel
+        if target.is_file():
+            target.unlink()
+        _remove_empty_parents(target.parent, root)
+    for rel in plan.get("changed", []) + plan.get("deleted", []):
+        source = Path(backup_dir) / rel
+        if source.is_file():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+
+
+# ---------- зависимости и тесты ----------
+
+def _run_pytest(root) -> int:
+    """python -m pytest -x -q в корне проекта."""
+    process = subprocess.run(
+        [sys.executable, "-m", "pytest", "-x", "-q"],
+        cwd=str(root), capture_output=True, text=True,
+    )
+    output = (process.stdout or "").strip()
+    if output:
+        print(output)
+    if process.returncode != 0 and (process.stderr or "").strip():
+        print(process.stderr.strip())
+    return process.returncode
+
+
+def _pip_install(root) -> int:
+    """pip install -r requirements.txt текущим python (из .venv)."""
+    process = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
+        cwd=str(root),
+    )
+    return process.returncode
+
+
+def _show_requirements_change(old_text: str, new_text: str) -> None:
+    print("Изменился requirements.txt:")
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    for line in new_lines:
+        if line.strip() and line not in old_lines:
+            print(f"  + {line}")
+    for line in old_lines:
+        if line.strip() and line not in new_lines:
+            print(f"  - {line}")
+
+
+# ---------- основной сценарий ----------
+
+def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
+                     runner=None, confirm_func=None) -> dict:
+    """Проверяет обновление и при согласии устанавливает его.
+
+    runner(root) -> код возврата тестов (по умолчанию pytest);
+    confirm_func(действие) -> bool (по умолчанию core.safety.confirm()).
+    Возвращает словарь со статусом: no_update / updated / declined / skipped /
+    failed / rolled_back / base_recorded.
+    """
+    root = Path(root)
+    confirm = confirm_func or safety.confirm
+    runner = runner or _run_pytest
+
+    settings = load_settings(root)
+    repo, branch = settings["repo"], settings["branch"]
+
+    version, version_error = read_version(root)
+    if version_error:
+        print(version_error)
+        log_event(f"updater: {version_error}")
+
+    try:
+        latest = fetch_latest(repo, branch)
+    except UpdateError as exc:
+        log_event(f"updater: проверка обновлений не удалась: {exc}")
+        print(f"Проверка обновлений не удалась ({exc}). Запускаю текущую версию.")
+        return {"status": "skipped", "error": str(exc)}
+
+    new_sha = latest["sha"]
+
+    if version is None:
+        # Первый запуск: версия неизвестна. При --auto вопрос пропущен — считаем
+        # ответ «да» на безопасный вариант: записать текущую версию как базовую.
+        question = f"записать текущую версию как базовую (sha {_short(new_sha)})"
+        if auto or confirm(question):
+            write_version(root, new_sha)
+            log_event(f"updater: версия {_short(new_sha)} записана как базовая")
+            print(f"Версия {_short(new_sha)} записана как базовая.")
+            return {"status": "base_recorded", "sha": new_sha}
+        old_sha = "unknown"
+    else:
+        old_sha = version["sha"]
+        if old_sha == new_sha:
+            print("Обновлений нет.")
+            return {"status": "no_update", "sha": new_sha}
+
+    with tempfile.TemporaryDirectory(prefix="athena_update_") as tmp:
+        try:
+            zip_path = download_archive(repo, new_sha, tmp, max_bytes=max_bytes)
+            archive_files = read_archive(zip_path, max_bytes=max_bytes)
+        except UpdateError as exc:
+            log_event(f"updater: обновление на {_short(new_sha)} отменено: {exc}")
+            print(f"Обновление отменено: {exc}")
+            return {"status": "failed", "error": str(exc)}
+
+        plan = build_plan(root, archive_files)
+        print(format_plan(old_sha, new_sha, latest["message"], plan))
+
+        if not auto and not confirm(f"обновить Athena до {_short(new_sha)}"):
+            print("Обновление отменено, запускаю текущую версию.")
+            return {"status": "declined", "sha": new_sha}
+
+        backup_dir = make_backup(root, old_sha, plan)
+        old_requirements = ""
+        req_path = root / "requirements.txt"
+        if req_path.is_file():
+            old_requirements = req_path.read_text(encoding="utf-8", errors="replace")
+
+        test_code = 1
+        try:
+            apply_plan(root, archive_files, plan)
+            requirements_changed = any(
+                rel == "requirements.txt" for rel in plan["new"] + plan["changed"]
+            )
+            if requirements_changed:
+                new_requirements = archive_files.get("requirements.txt", b"").decode("utf-8", errors="replace")
+                _show_requirements_change(old_requirements, new_requirements)
+                if auto or confirm("установить зависимости (pip install -r requirements.txt)"):
+                    code = _pip_install(root)
+                    if code != 0:
+                        print(f"pip install завершился с кодом {code}.")
+                else:
+                    print("Зависимости не устанавливались.")
+            test_code = runner(root)
+        except Exception as exc:  # noqa: BLE001 — сбой установки тоже откатываем
+            print(f"Ошибка при обновлении: {exc}")
+            log_event(f"updater: ошибка при обновлении на {_short(new_sha)}: {exc!r}")
+            test_code = 1
+
+        if test_code != 0:
+            rollback(root, backup_dir, plan)
+            log_event(f"updater: тесты/установка не прошли для {_short(new_sha)}, выполнен откат")
+            print("Тесты после обновления не прошли — версия откатана к прежней. version.json не изменён.")
+            return {"status": "rolled_back", "sha": old_sha, "failed_sha": new_sha, "plan": plan}
+
+        write_version(root, new_sha)
+        log_event(f"updater: Athena обновлена до {_short(new_sha)}")
+        print(f"Athena обновлена до {_short(new_sha)}.")
+        if any(rel in SELF_FILES for rel in plan["new"] + plan["changed"]):
+            print("Новые run.py / core/updater.py вступят в силу при следующем запуске.")
+        return {"status": "updated", "sha": new_sha, "plan": plan, "backup": str(backup_dir)}

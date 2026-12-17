@@ -1,0 +1,692 @@
+"""Тесты автообновления (core/updater.py и run.py) без реального интернета.
+
+Сеть подменяется: urlopen возвращает поддельные ответы GitHub API и архив.
+Все файловые операции идут во временной папке-проекте (tmp_path).
+"""
+
+import importlib.util
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core import updater  # noqa: E402
+
+OLD_SHA = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+NEW_SHA = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+REPO = "i-dont-know-dev/athena_cli"
+BRANCH = "arena/e1d6918f-athena-cli"
+
+
+@pytest.fixture(autouse=True)
+def no_real_pip(monkeypatch):
+    """В тестах никогда не запускаем настоящий pip install."""
+    monkeypatch.setattr(updater, "_pip_install", lambda root: 0)
+
+
+def _zip_bytes(files: dict, top: str = "athena_cli-new") -> bytes:
+    """Собирает zip из {путь: текст}. top='' — без верхней папки (для zip-slip)."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel, content in files.items():
+            name = f"{top}/{rel}" if top else rel
+            zf.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _base_files() -> dict:
+    """Стандартный «новый архив»: все файлы проекта, кроме защищённых."""
+    return {
+        "athena.py": "# athena ok\n",
+        "run.py": "# run ok\n",
+        "README.md": "новый readme\n",
+        "requirements.txt": "sympy>=1.12\npytest>=8.0\n",
+        ".gitignore": ".venv/\n",
+        "core/__init__.py": "",
+        "core/updater.py": "# updater ok\n",
+        "core/test_core.py": "# tests\n",
+        "modules/math/module.py": "# math ok\n",
+        "modules/math/manifest.json": "{}\n",
+        "models/rules_v0/model.json": '{"name": "rules_v0"}\n',
+        "models/rules_v0/brain.py": "# brain ok\n",
+        "skills/README.md": "# skills\n",
+    }
+
+
+def _old_files() -> dict:
+    """Файлы старой версии на диске (отличаются от нового архива)."""
+    return {rel: "OLD " + content for rel, content in _base_files().items()}
+
+
+def _make_project(tmp_path, sha=OLD_SHA, files=None) -> Path:
+    """Временный проект на диске: код, data/config.json, data/version.json."""
+    project = tmp_path / "project"
+    project.mkdir()
+    files = files if files is not None else _old_files()
+    for rel, content in files.items():
+        path = project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    (project / "data").mkdir(exist_ok=True)
+    (project / "data" / "config.json").write_text(json.dumps({
+        "active_model": "rules_v0",
+        "update": {"repo": REPO, "branch": BRANCH},
+    }), encoding="utf-8")
+    if sha is not None:
+        (project / "data" / "version.json").write_text(
+            json.dumps({"sha": sha, "updated_at": "2026-01-01T00:00:00"}), encoding="utf-8"
+        )
+    (project / "workspace").mkdir(exist_ok=True)
+    (project / "workspace" / "my_note.txt").write_text("моя заметка", encoding="utf-8")
+    (project / "models" / "my_model").mkdir(parents=True, exist_ok=True)
+    (project / "models" / "my_model" / "model.json").write_text('{"name": "my_model"}', encoding="utf-8")
+    (project / ".venv").mkdir(exist_ok=True)
+    (project / ".venv" / "marker.txt").write_text("venv", encoding="utf-8")
+    return project
+
+
+class FakeResponse(io.BytesIO):
+    """Ответ urlopen: байты и заголовки."""
+
+    def __init__(self, data: bytes, headers=None):
+        super().__init__(data)
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _install_fake_network(monkeypatch, sha=NEW_SHA, message="Новый коммит", zip_data=None,
+                          api_error=None, archive_error=None, archive_headers=None):
+    """Подменяет urlopen: API отдаёт sha, архив — zip_data."""
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        url = request.full_url
+        calls.append({"url": url, "headers": dict(request.header_items()), "timeout": timeout})
+        if "api.github.com" in url:
+            if api_error is not None:
+                raise api_error
+            payload = {"sha": sha, "commit": {"message": message}}
+            return FakeResponse(json.dumps(payload).encode("utf-8"))
+        if "github.com" in url and url.endswith(".zip"):
+            if archive_error is not None:
+                raise archive_error
+            data = zip_data if zip_data is not None else _zip_bytes(_base_files())
+            return FakeResponse(data, headers=archive_headers or {"Content-Length": str(len(data))})
+        raise AssertionError(f"неожиданный URL: {url}")
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+    return calls
+
+
+def _answers(*answers):
+    """Функция confirm для теста: отвечает по очереди и записывает вопросы."""
+    queue = list(answers)
+
+    def confirm(action, ask=None):
+        confirm.asked.append(action)
+        return queue.pop(0) if queue else False
+
+    confirm.asked = []
+    return confirm
+
+
+# ---------- 1. нет обновления ----------
+
+def test_no_update(tmp_path, monkeypatch):
+    project = _make_project(tmp_path, sha=NEW_SHA)
+    calls = _install_fake_network(monkeypatch, sha=NEW_SHA)
+    confirm = _answers(True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "no_update"
+    assert confirm.asked == []  # вопросов не задаём
+    assert any("api.github.com/repos/i-dont-know-dev/athena_cli/commits/" in c["url"] for c in calls)
+    assert calls[0]["headers"].get("Accept") == "application/vnd.github+json"
+    assert calls[0]["timeout"] == 10
+
+
+# ---------- 2. есть обновление и согласие ----------
+
+def test_update_accepted(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    calls = _install_fake_network(monkeypatch)
+    confirm = _answers(True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    # Архив качается по sha, а не по имени ветки.
+    assert any(c["url"] == f"https://github.com/{REPO}/archive/{NEW_SHA}.zip" for c in calls)
+    assert (project / "README.md").read_text(encoding="utf-8") == "новый readme\n"
+    # version.json обновлён.
+    version = json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))
+    assert version["sha"] == NEW_SHA
+    assert version["updated_at"]
+    # Бэкап старого кода сделан в data/backups/<старый_sha>/.
+    backup = project / "data" / "backups" / OLD_SHA
+    assert (backup / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    assert (backup / "athena.py").is_file()
+    # run.py и core/updater.py не тронуты во время работы: лежат как *.new.
+    assert (project / "run.py").read_text(encoding="utf-8") == _old_files()["run.py"]
+    assert (project / "run.py.new").read_text(encoding="utf-8") == _base_files()["run.py"]
+    assert (project / "core" / "updater.py.new").is_file()
+    # Обычные файлы обновлены сразу.
+    assert (project / "athena.py").read_text(encoding="utf-8") == _base_files()["athena.py"]
+
+
+def test_plan_shows_versions_files_and_message(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files["README.md"] = "совсем новый\n"
+    new_files.pop("skills/README.md")
+    new_files["modules/newmod/module.py"] = "# new\n"
+    _install_fake_network(monkeypatch, message="Добавил модуль newmod", zip_data=_zip_bytes(new_files))
+    confirm = _answers(False)
+
+    updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+    out = capsys.readouterr().out
+    assert OLD_SHA[:7] in out and NEW_SHA[:7] in out
+    assert "b'" not in out  # requirements.txt показывается текстом, а не байтами
+    assert "Добавил модуль newmod" in out
+    assert "modules/newmod/module.py" in out
+    assert "README.md" in out
+    assert "skills/README.md" in out
+    # Удаление показано до установки.
+    assert "удалённые файлы" in out
+
+
+# ---------- 3. есть обновление и отказ ----------
+
+def test_update_declined(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch)
+    confirm = _answers(False)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "declined"
+    assert confirm.asked  # вопрос был задан
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    version = json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))
+    assert version["sha"] == OLD_SHA
+    assert not (project / "run.py.new").exists()
+    assert not (project / "data" / "backups").exists()
+
+
+# ---------- 4-5. сеть: нет интернета и 404 ----------
+
+def test_no_network_does_not_crash(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, api_error=URLError("нет сети"))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "skipped"
+    assert "нет сети" in result["error"]
+    assert "текущую версию" in capsys.readouterr().out
+    # Файлы и version.json не тронуты.
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
+
+
+def test_http_404_does_not_crash(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    error = HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
+    _install_fake_network(monkeypatch, api_error=error)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "skipped"
+    assert "404" in result["error"]
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+
+
+def test_api_rate_limit_403_does_not_crash(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    error = HTTPError("https://api.github.com/x", 403, "rate limit", {}, None)
+    _install_fake_network(monkeypatch, api_error=error)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+    assert result["status"] == "skipped"
+    assert "403" in result["error"]
+
+
+# ---------- 6. zip-slip ----------
+
+def test_zip_slip_parent_dir_is_blocked(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    malicious = _zip_bytes({"../evil.txt": "взлом", "README.md": "x"}, top="")
+    _install_fake_network(monkeypatch, zip_data=malicious)
+    confirm = _answers(True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "failed"
+    assert "выходит за корень" in result["error"]
+    assert confirm.asked == []  # до вопроса об установке не дошли
+    assert not (project.parent / "evil.txt").exists()  # за пределами проекта ничего нет
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+
+
+def test_zip_slip_absolute_path_is_blocked(tmp_path):
+    zip_path = tmp_path / "abs.zip"
+    zip_path.write_bytes(_zip_bytes({"/tmp/evil.txt": "x", "a.txt": "y"}, top=""))
+    with pytest.raises(updater.UpdateError):
+        updater.read_archive(zip_path)
+
+
+def test_zip_slip_windows_drive_is_blocked(tmp_path):
+    zip_path = tmp_path / "drive.zip"
+    zip_path.write_bytes(_zip_bytes({"C:\\Windows\\evil.txt": "x"}, top=""))
+    with pytest.raises(updater.UpdateError):
+        updater.read_archive(zip_path)
+
+
+def test_zip_outside_top_folder_is_blocked(tmp_path):
+    zip_path = tmp_path / "escape.zip"
+    zip_path.write_bytes(_zip_bytes({"repo-sha/../../evil.txt": "x"}, top=""))
+    with pytest.raises(updater.UpdateError):
+        updater.read_archive(zip_path)
+
+
+# ---------- 7. архив больше лимита ----------
+
+def test_archive_bigger_than_limit_by_content_length(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, archive_headers={"Content-Length": str(999 * 1024 * 1024)})
+
+    result = updater.check_and_update(
+        root=project, confirm_func=_answers(True), runner=lambda r: 0, max_bytes=1024
+    )
+
+    assert result["status"] == "failed"
+    assert "лимит" in result["error"]
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+
+
+def test_archive_bigger_than_limit_while_streaming(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch)  # Content-Length честный и большой
+
+    result = updater.check_and_update(
+        root=project, confirm_func=_answers(True), runner=lambda r: 0, max_bytes=50
+    )
+
+    assert result["status"] == "failed"
+    assert "лимит" in result["error"]
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
+
+
+def test_default_archive_limit_is_50mb():
+    assert updater.MAX_ARCHIVE_BYTES == 50 * 1024 * 1024
+
+
+# ---------- 8. защищённые папки ----------
+
+def test_protected_paths_are_never_touched(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    # Вредоносный/странный архив пытается залезть в защищённые папки.
+    new_files["data/config.json"] = '{"active_model": "hacked"}'
+    new_files["data/version.json"] = '{"sha": "fake"}'
+    new_files["workspace/my_note.txt"] = "перезаписано"
+    new_files["workspace/new.txt"] = "новое"
+    new_files[".venv/marker.txt"] = "испорчено"
+    new_files[".git/config"] = "испорчено"
+    new_files["models/rules_v0/model.json"] = '{"name": "rules_v0", "version": "9"}'
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert (project / "workspace" / "my_note.txt").read_text(encoding="utf-8") == "моя заметка"
+    assert not (project / "workspace" / "new.txt").exists()
+    assert (project / ".venv" / "marker.txt").read_text(encoding="utf-8") == "venv"
+    assert not (project / ".git").exists()
+    config = json.loads((project / "data" / "config.json").read_text(encoding="utf-8"))
+    assert config["active_model"] == "rules_v0"
+    # Защищённые пути попали в skipped_protected.
+    assert "data/config.json" in result["plan"]["skipped_protected"]
+    assert "workspace/my_note.txt" in result["plan"]["skipped_protected"]
+    assert ".venv/marker.txt" in result["plan"]["skipped_protected"]
+    # Модель из архива обновилась, а своя модель пользователя осталась.
+    assert (project / "models" / "rules_v0" / "model.json").read_text(encoding="utf-8") == '{"name": "rules_v0", "version": "9"}'
+    assert (project / "models" / "my_model" / "model.json").is_file()
+
+
+def test_user_models_not_in_archive_are_not_deleted(tmp_path):
+    project = _make_project(tmp_path)
+    archive_files = {rel: content.encode() for rel, content in _base_files().items()}
+    plan = updater.build_plan(project, archive_files)
+    assert "models/my_model/model.json" not in plan["deleted"]
+    assert "workspace/my_note.txt" not in plan["deleted"]
+
+
+def test_removed_files_are_deleted_after_confirm(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files.pop("skills/README.md")
+    new_files.pop("modules/math/module.py")
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+    confirm = _answers(True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert not (project / "skills" / "README.md").exists()
+    assert not (project / "modules" / "math" / "module.py").exists()
+    # Удалённые файлы сохранены в бэкапе.
+    assert (project / "data" / "backups" / OLD_SHA / "skills" / "README.md").is_file()
+
+
+# ---------- 9. упавшие тесты вызывают откат ----------
+
+def test_failed_tests_rollback(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files["README.md"] = "сломанный readme\n"
+    new_files["modules/broken/module.py"] = "# сломанный модуль\n"
+    new_files["core/test_core.py"] = "# падающие тесты\n"
+    new_files.pop("skills/README.md")
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 1)
+
+    assert result["status"] == "rolled_back"
+    # Изменённые файлы вернулись к старым.
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    assert (project / "core" / "test_core.py").read_text(encoding="utf-8") == _old_files()["core/test_core.py"]
+    # Новые файлы удалены, включая каталог.
+    assert not (project / "modules" / "broken" / "module.py").exists()
+    assert not (project / "modules" / "broken").exists()
+    # Удалённый файл восстановлен.
+    assert (project / "skills" / "README.md").read_text(encoding="utf-8") == _old_files()["skills/README.md"]
+    # version.json остался старым.
+    version = json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))
+    assert version["sha"] == OLD_SHA
+    assert "откатана" in capsys.readouterr().out
+
+
+def test_exception_during_install_triggers_rollback(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch)
+    original = updater.apply_plan
+
+    def failing_apply(root, archive_files, plan):
+        original(root, archive_files, plan)
+        raise OSError("диск переполнен")
+
+    monkeypatch.setattr(updater, "apply_plan", failing_apply)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "rolled_back"
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
+
+
+# ---------- 10. повреждённый zip и version.json ----------
+
+def test_corrupted_zip(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, zip_data="это не zip-архив".encode("utf-8"))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "failed"
+    assert "повреждён" in result["error"]
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
+
+
+def test_corrupted_version_json_asks_for_base_version(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    (project / "data" / "version.json").write_text("{это не json", encoding="utf-8")
+    _install_fake_network(monkeypatch, sha=NEW_SHA)
+    confirm = _answers(True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "base_recorded"
+    assert confirm.asked and "базовую" in confirm.asked[0]
+    version = json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))
+    assert version["sha"] == NEW_SHA
+    # Файлы не менялись: мы только записали базовую версию.
+    assert (project / "athena.py").read_text(encoding="utf-8") == _old_files()["athena.py"]
+
+
+def test_read_version_reports_corruption(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "version.json").write_text("[1, 2, 3]", encoding="utf-8")
+    version, problem = updater.read_version(tmp_path)
+    assert version is None and "повреждён" in problem
+
+
+# ---------- 11. первый запуск без version.json ----------
+
+def test_first_run_no_version_records_base(tmp_path, monkeypatch):
+    project = _make_project(tmp_path, sha=None)
+    _install_fake_network(monkeypatch, sha=NEW_SHA)
+    confirm = _answers(True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "base_recorded"
+    assert (project / "data" / "version.json").is_file()
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == NEW_SHA
+
+
+def test_first_run_no_version_declines_base_and_updates(tmp_path, monkeypatch):
+    project = _make_project(tmp_path, sha=None)
+    _install_fake_network(monkeypatch, sha=NEW_SHA)
+    # 1-й ответ: не записывать базовую версию; 2-й: обновиться.
+    confirm = _answers(False, True)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    # 1) записать базовую? 2) обновить? 3) pip install? (здесь — нет)
+    assert len(confirm.asked) == 3
+    assert "базовую" in confirm.asked[0] and "обновить" in confirm.asked[1]
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == NEW_SHA
+    assert (project / "athena.py").read_text(encoding="utf-8") == "# athena ok\n"
+
+
+# ---------- 12. флаг --auto ----------
+
+def test_auto_flag_skips_questions(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch)
+    confirm = _answers()  # ни одного «да» не будет
+
+    result = updater.check_and_update(root=project, auto=True, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert confirm.asked == []
+
+
+def test_auto_flag_on_first_run_records_base_without_question(tmp_path, monkeypatch):
+    project = _make_project(tmp_path, sha=None)
+    _install_fake_network(monkeypatch)
+    confirm = _answers()
+
+    result = updater.check_and_update(root=project, auto=True, confirm_func=confirm, runner=lambda r: 0)
+    assert result["status"] == "base_recorded"
+    assert confirm.asked == []
+
+
+# ---------- 13. requirements.txt ----------
+
+def test_requirements_change_asks_for_pip(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files["requirements.txt"] = "sympy>=1.13\npytest>=8.0\nrequests>=2.31\n"
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+    pip_calls = []
+    monkeypatch.setattr(updater, "_pip_install", lambda root: pip_calls.append(root) or 0)
+    confirm = _answers(True, True)  # 1) обновить  2) поставить зависимости
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert len(pip_calls) == 1
+    assert any("pip install" in a for a in confirm.asked)
+    out = capsys.readouterr().out
+    assert "requirements.txt" in out and "requests>=2.31" in out
+    assert "b'" not in out  # requirements.txt показывается текстом, а не байтами
+
+
+def test_requirements_change_declined_for_pip(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files["requirements.txt"] = "sympy>=1.13\npytest>=8.0\n"
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+    pip_calls = []
+    monkeypatch.setattr(updater, "_pip_install", lambda root: pip_calls.append(root) or 0)
+    confirm = _answers(True, False)
+
+    result = updater.check_and_update(root=project, confirm_func=confirm, runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert pip_calls == []
+    assert "Зависимости не устанавливались" in capsys.readouterr().out
+
+
+# ---------- 14. бэкапы: хранить последние 3 ----------
+
+def test_only_three_backups_are_kept(tmp_path):
+    backups = tmp_path / "data" / "backups"
+    for i, name in enumerate(["b1", "b2", "b3", "b4", "b5"]):
+        (backups / name).mkdir(parents=True)
+        (backups / name / "f.txt").write_text(str(i), encoding="utf-8")
+    # Явно задаём время, чтобы порядок был предсказуем.
+    import os
+    for i, name in enumerate(["b1", "b2", "b3", "b4", "b5"]):
+        os.utime(backups / name, (1000 + i * 100, 1000 + i * 100))
+
+    removed = updater.prune_backups(tmp_path, keep=3)
+
+    left = sorted(p.name for p in backups.iterdir())
+    assert left == ["b3", "b4", "b5"]
+    assert sorted(removed) == ["b1", "b2"]
+
+
+def test_make_backup_protects_new_backup_and_keeps_three(tmp_path):
+    project = _make_project(tmp_path)
+    for i, name in enumerate(["x1", "x2", "x3"]):
+        (project / "data" / "backups" / name).mkdir(parents=True)
+        import os
+        os.utime(project / "data" / "backups" / name, (1000 + i, 1000 + i))
+    plan = {"new": [], "changed": ["README.md"], "deleted": []}
+
+    backup = updater.make_backup(project, OLD_SHA, plan)
+
+    assert backup.is_dir() and (backup / "README.md").is_file()
+    names = sorted(p.name for p in (project / "data" / "backups").iterdir())
+    assert len(names) == 3
+    assert OLD_SHA in names
+
+
+# ---------- 15. run.py: отложенные *.new и тонкий запуск ----------
+
+def test_apply_pending_updates_replaces_self(tmp_path):
+    spec = importlib.util.spec_from_file_location("athena_run_module", ROOT / "run.py")
+    run_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_module)
+
+    (tmp_path / "core").mkdir()
+    (tmp_path / "run.py").write_text("старый run\n", encoding="utf-8")
+    (tmp_path / "run.py.new").write_text("новый run\n", encoding="utf-8")
+    (tmp_path / "core" / "updater.py").write_text("старый updater\n", encoding="utf-8")
+    (tmp_path / "core" / "updater.py.new").write_text("новый updater\n", encoding="utf-8")
+
+    run_module.apply_pending_updates(tmp_path)
+
+    assert (tmp_path / "run.py").read_text(encoding="utf-8") == "новый run\n"
+    assert (tmp_path / "core" / "updater.py").read_text(encoding="utf-8") == "новый updater\n"
+    assert not (tmp_path / "run.py.new").exists()
+    assert not (tmp_path / "core" / "updater.py.new").exists()
+
+
+def test_run_py_launches_athena_even_if_update_fails(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location("athena_run_module2", ROOT / "run.py")
+    run_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_module)
+    monkeypatch.setattr(run_module, "apply_pending_updates", lambda root=None: None)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--auto", "-q", "реши 2+2"])
+    launched = []
+
+    from core import updater as real_updater
+
+    seen = {}
+
+    def broken_update(auto=False):
+        seen["auto"] = auto
+        raise RuntimeError("сеть отвалилась")
+
+    monkeypatch.setattr(real_updater, "check_and_update", broken_update)
+    monkeypatch.setattr(run_module.subprocess, "call", lambda cmd: launched.append(cmd) or 0)
+
+    code = run_module.main()
+
+    assert code == 0
+    assert seen["auto"] is True  # флаг --auto передан в updater
+    assert launched and launched[0][1].endswith("athena.py")
+    assert launched[0][2:] == ["-q", "реши 2+2"]  # --auto в athena.py не передаётся
+
+
+# ---------- 16. служебное ----------
+
+def test_load_settings_reads_repo_and_branch(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "config.json").write_text(json.dumps({
+        "update": {"repo": "user/repo", "branch": "main"}
+    }), encoding="utf-8")
+    settings = updater.load_settings(tmp_path)
+    assert settings == {"repo": "user/repo", "branch": "main"}
+
+
+def test_load_settings_falls_back_on_broken_config(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "config.json").write_text("{битый", encoding="utf-8")
+    assert updater.load_settings(tmp_path) == updater.DEFAULT_UPDATE
+
+
+def test_repo_config_points_to_github():
+    settings = updater.load_settings(ROOT)
+    assert settings["repo"] == REPO
+    assert settings["branch"] == BRANCH
+    assert "/" in settings["repo"]
+
+
+def test_archive_top_folder_is_stripped(tmp_path):
+    zip_path = tmp_path / "top.zip"
+    zip_path.write_bytes(_zip_bytes({"README.md": "x", "core/a.py": "y"}, top="athena_cli-abc"))
+    files = updater.read_archive(zip_path)
+    assert sorted(files) == ["README.md", "core/a.py"]
+
+
+def test_self_files_are_detected_and_not_written_in_place(tmp_path):
+    project = _make_project(tmp_path)
+    archive_files = {rel: content.encode() for rel, content in _base_files().items()}
+    plan = updater.build_plan(project, archive_files)
+    assert "run.py" in plan["changed"]
+    assert "core/updater.py" in plan["changed"]
+
+    updater.apply_plan(project, archive_files, plan)
+    assert (project / "run.py").read_text(encoding="utf-8") == _old_files()["run.py"]  # старый на месте
+    assert (project / "run.py.new").read_text(encoding="utf-8") == _base_files()["run.py"]
+    assert (project / "core" / "updater.py.new").is_file()
