@@ -1,1 +1,1 @@
-syka blya
+test obnovleniya
