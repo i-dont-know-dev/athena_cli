@@ -996,3 +996,163 @@ def test_update_flow_prints_one_line_test_result(tmp_path, monkeypatch, capsys):
     assert (project / "data" / "logs" / "update_tests.log").is_file()
     # В плане не больше 5 файлов в списке: список изменённых в фикстуре короткий.
     assert "изменённые файлы" in out
+
+
+# ---------- 20. тесты не пишут в настоящие data/ ----------
+
+def test_real_athena_log_unchanged_after_tests(real_data_snapshot):
+    """После всех тестов настоящий data/logs/athena.log не изменился."""
+    from conftest import REAL_LOG_FILE, _fingerprint
+
+    assert _fingerprint(REAL_LOG_FILE) == real_data_snapshot["log"], \
+        "тесты записали что-то в настоящий data/logs/athena.log"
+
+
+def test_real_version_backups_and_tests_log_untouched(real_data_snapshot):
+    """Настоящие data/version.json, data/backups/ и update_tests.log тесты не трогают."""
+    from conftest import REAL_BACKUPS_DIR, REAL_TESTS_LOG, REAL_VERSION_FILE, _fingerprint
+
+    assert _fingerprint(REAL_VERSION_FILE) == real_data_snapshot["version"]
+    assert _fingerprint(REAL_TESTS_LOG) == real_data_snapshot["tests_log"]
+    names = sorted(p.name for p in REAL_BACKUPS_DIR.iterdir()) if REAL_BACKUPS_DIR.is_dir() else None
+    assert names == real_data_snapshot["backups"]
+
+
+def test_tests_write_only_to_tmp_isolated_data(tmp_path):
+    """Во время тестов log_event пишет во временную папку, а не в data/."""
+    from core import log as athena_log
+    from core.log import log_event, read_log
+
+    log_event("проверка изоляции лога")
+    assert athena_log.LOG_FILE.is_relative_to(tmp_path)
+    assert "проверка изоляции лога" in read_log()
+
+
+# ---------- 21. проверка sha256 после установки ----------
+
+def test_install_reports_count_verified_and_project_root(tmp_path, monkeypatch, capsys):
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(_base_files()))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert result["status"] == "updated"
+    installed = len(result["plan"]["new"]) + len(result["plan"]["changed"])
+    assert installed > 0
+    assert f"Установлено файлов: {installed}, проверено: {installed} OK" in out
+    assert f"Корень проекта: {project.resolve()}" in out
+
+
+def test_apply_plan_verifies_sha256_against_archive(tmp_path, monkeypatch):
+    """Если файл на диске после записи не совпал с архивом — InstallError с именем файла."""
+    project = _make_project(tmp_path)
+    archive_files = {rel: content.encode() for rel, content in _base_files().items()}
+    plan = updater.build_plan(project, archive_files)
+
+    real_write = Path.write_bytes
+
+    def corrupted_write(self, data):
+        # Имитируем «файл записался, но не так»: портим содержимое README.md.
+        if self.name == "README.md":
+            data = data + b"corrupted"
+        return real_write(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", corrupted_write)
+
+    with pytest.raises(updater.InstallError) as info:
+        updater.apply_plan(project, archive_files, plan)
+    assert "не удалось записать: README.md" in str(info.value)
+
+
+def test_hash_mismatch_rolls_back_and_prints_message(tmp_path, monkeypatch, capsys):
+    """sha256 не совпал после установки → откат, сообщение «не удалось записать: <файл>»."""
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(_base_files()))
+
+    def broken_verify(root, archive_files, installed):
+        # Притворяемся, что проверка нашла расхождение в README.md.
+        raise updater.InstallError("README.md", "sha256 не совпал")
+
+    monkeypatch.setattr(updater, "verify_installed", broken_verify)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert result["status"] == "rolled_back"
+    assert "не удалось записать: README.md" in out
+    assert "откатана к прежней" in out
+    # Старые файлы вернулись, version.json не изменился.
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
+
+
+def test_verify_installed_counts_ok(tmp_path):
+    project = _make_project(tmp_path)
+    files = {"a.txt": b"aaa\n", "b.txt": b"bbb\n"}
+    for rel, data in files.items():
+        (project / rel).write_bytes(data)
+    assert updater.verify_installed(project, files, ["a.txt", "b.txt"]) == 2
+
+
+# ---------- 22. лог UTF-8 и полный sha ----------
+
+def test_log_records_contain_full_sha_and_utf8(tmp_path, monkeypatch):
+    """Записи апдейтера в логе содержат полный sha (40 символов), файл — UTF-8."""
+    import core.log as athena_log
+    from core.log import read_log
+
+    project = _make_project(tmp_path)
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(_base_files()))
+    log_before = len(read_log(athena_log.LOG_FILE))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert len(NEW_SHA) == 40
+    fresh = read_log(athena_log.LOG_FILE)[log_before:]
+    assert fresh.strip(), "апдейтер должен был что-то записать в лог"
+    # Во всех свежих записях — полный sha, короткого нет.
+    assert all((NEW_SHA in line) or (OLD_SHA in line) for line in fresh.splitlines())
+    assert NEW_SHA[:7] not in fresh.replace(NEW_SHA, "")
+    # Файл лога — настоящий UTF-8 с русским текстом.
+    raw = athena_log.LOG_FILE.read_bytes()
+    raw.decode("utf-8")
+    assert "обновлена".encode("utf-8") in raw
+
+
+def test_log_record_format_has_timestamp_and_full_sha():
+    """Формат записи: [время] <полный sha> updater: ... — sha в начале записи."""
+    import core.log as athena_log
+    from core.log import read_log
+    from core import updater as up
+
+    up.log_update(NEW_SHA, "проверка формата")
+    last = read_log(athena_log.LOG_FILE).strip().splitlines()[-1]
+    assert last.startswith("[")
+    payload = last.split("] ", 1)[1]
+    assert payload.startswith(f"{NEW_SHA} updater: проверка формата")
+    assert len(NEW_SHA) == 40
+
+
+# ---------- 23. README A -> README B (в т.ч. CRLF) ----------
+
+@pytest.mark.parametrize("new_content", [b"B", b"B\r\n", b"B\n", b"B\r\nline2\r\n"])
+def test_readme_a_to_b_with_crlf(tmp_path, monkeypatch, new_content):
+    """Старая версия README «A», новая «B» (в т.ч. CRLF): после обновления на диске «B»."""
+    project = _make_project(tmp_path)
+    old_files = _old_files()
+    (project / "README.md").write_bytes(b"A")
+    old_files["README.md"] = "A"
+    new_files = dict(_base_files())
+    new_files["README.md"] = new_content.decode("utf-8")  # zip-архив с нужными байтами
+    zip_bytes = _zip_bytes(new_files)
+
+    _install_fake_network(monkeypatch, zip_data=zip_bytes)
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    on_disk = (project / "README.md").read_bytes()
+    assert on_disk == new_content  # байт-в-байт, включая CRLF
+    assert (project / "README.md").read_text(encoding="utf-8").startswith("B")
+    assert b"B" in on_disk and on_disk != b"A"

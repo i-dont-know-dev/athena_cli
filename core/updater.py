@@ -14,6 +14,7 @@
 Любая сетевая ошибка не роняет Athena: пишем в лог и запускаем как есть.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,10 @@ from core.log import log_event as _log_event
 log_event = _log_event  # тесты могут подменить updater.log_event
 
 ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+VERSION_FILE = DATA_DIR / "version.json"
+BACKUPS_DIR = DATA_DIR / "backups"
+TESTS_LOG_FILE = DATA_DIR / "logs" / "update_tests.log"
 
 TIMEOUT = 10
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
@@ -43,7 +48,7 @@ KEEP_BACKUPS = 3
 PLAN_MAX_ITEMS = 5
 # Сколько упавших тестов показывать в консоли (остальные — в лог).
 MAX_SHOWN_FAILURES = 5
-TESTS_LOG = Path("data") / "logs" / "update_tests.log"
+TESTS_LOG = Path("data") / "logs" / "update_tests.log"  # путь относительно корня проекта
 
 DEFAULT_UPDATE = {
     "repo": "i-dont-know-dev/athena_cli",
@@ -70,7 +75,18 @@ class UpdateError(Exception):
 
 
 def _short(sha) -> str:
+    """Короткий sha — только для плана в консоли."""
     return str(sha)[:7] if sha and sha != "unknown" else "неизвестна"
+
+
+def _full(sha) -> str:
+    """Полный sha — для лога и сообщений об установке."""
+    return str(sha) if sha else "unknown"
+
+
+def log_update(sha, message: str) -> None:
+    """Запись апдейтера в лог начинается с полного sha: «<sha> updater: ...»."""
+    log_event(f"{_full(sha)} updater: {message}")
 
 
 def _mb(limit: int) -> str:
@@ -97,7 +113,7 @@ def load_settings(root=ROOT) -> dict:
 
 def read_version(root=ROOT):
     """Читает data/version.json. Возвращает (версия или None, текст ошибки или None)."""
-    path = Path(root) / "data" / "version.json"
+    path = _version_path(root)
     if not path.exists():
         return None, None
     try:
@@ -111,7 +127,7 @@ def read_version(root=ROOT):
 
 def write_version(root, sha) -> None:
     """Записывает data/version.json с новым sha и временем обновления."""
-    path = Path(root) / "data" / "version.json"
+    path = _version_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"sha": str(sha), "updated_at": datetime.now().isoformat(timespec="seconds")}
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -376,8 +392,9 @@ def format_plan(old_sha, new_sha, message: str, plan: dict) -> str:
 
 def log_plan(old_sha, new_sha, plan: dict) -> None:
     """Полные списки файлов плана — в лог (в консоли показываем только первые 5)."""
-    log_event(
-        f"updater: план {_short(old_sha)} -> {_short(new_sha)}: "
+    log_update(
+        new_sha,
+        f"план {_full(old_sha)} -> {_full(new_sha)}: "
         f"новые ({len(plan.get('new', []))}): {', '.join(plan.get('new', [])) or '—'}; "
         f"изменённые ({len(plan.get('changed', []))}): {', '.join(plan.get('changed', [])) or '—'}; "
         f"удалённые ({len(plan.get('deleted', []))}): {', '.join(plan.get('deleted', [])) or '—'}"
@@ -398,9 +415,14 @@ def _unique_dir(path: Path) -> Path:
     return candidate
 
 
+def backups_root_for(root) -> Path:
+    """Папка бэкапов: для корня проекта — BACKUPS_DIR (тесты могут подменить)."""
+    return Path(BACKUPS_DIR) if Path(root) == ROOT else Path(root) / "data" / "backups"
+
+
 def prune_backups(root, keep=KEEP_BACKUPS, protect=None) -> list:
     """Оставляет последние keep бэкапов в data/backups/, старые удаляет."""
-    backups_root = Path(root) / "data" / "backups"
+    backups_root = backups_root_for(root)
     if not backups_root.is_dir():
         return []
     dirs = [p for p in backups_root.iterdir() if p.is_dir()]
@@ -424,7 +446,7 @@ def make_backup(root, old_sha, plan: dict) -> Path:
     """Копирует изменяемые и удаляемые файлы в data/backups/<старый_sha>/."""
     root = Path(root)
     name = str(old_sha) if old_sha and old_sha != "unknown" else "unknown"
-    backup_dir = _unique_dir(root / "data" / "backups" / name)
+    backup_dir = _unique_dir(backups_root_for(root) / name)
     backup_dir.mkdir(parents=True, exist_ok=True)
     for rel in list(plan.get("changed", [])) + list(plan.get("deleted", [])):
         source = root / rel
@@ -448,8 +470,33 @@ def _remove_empty_parents(folder: Path, root: Path) -> None:
         folder = folder.parent
 
 
+def _version_path(root) -> Path:
+    """Путь к version.json: для корня проекта — VERSION_FILE (тесты могут подменить)."""
+    return Path(VERSION_FILE) if Path(root) == ROOT else Path(root) / "data" / "version.json"
+
+
+def _tests_log_path(root) -> Path:
+    """Путь к логу тестов: для корня проекта — TESTS_LOG_FILE (тесты могут подменить)."""
+    return Path(TESTS_LOG_FILE) if Path(root) == ROOT else Path(root) / TESTS_LOG
+
+
+class InstallError(Exception):
+    """Файл не удалось записать или он не совпал с архивом после записи."""
+
+    def __init__(self, rel: str, reason: str = "", message: str = ""):
+        self.rel = rel
+        super().__init__(message or f"не удалось записать: {rel}" + (f" ({reason})" if reason else ""))
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def apply_plan(root, archive_files: dict, plan: dict) -> list:
-    """Копирует новые/изменённые файлы и удаляет лишние. Возвращает список записанных."""
+    """Копирует новые/изменённые файлы, удаляет лишние и сверяет sha256 на диске.
+
+    Возвращает список установленных файлов. Не совпало — InstallError.
+    """
     root = Path(root)
     written = []
     for rel in plan.get("new", []) + plan.get("changed", []):
@@ -457,8 +504,16 @@ def apply_plan(root, archive_files: dict, plan: dict) -> list:
         if rel in SELF_FILES:
             # Работающие run.py и core/updater.py не трогаем: кладём *.new.
             target = target.with_name(target.name + ".new")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(archive_files[rel])
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive_files[rel])
+            on_disk = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise InstallError(rel, str(exc), message=f"не удалось записать: {rel} ({exc})") from exc
+        # Сверяем то, что реально лежит на диске, с тем, что было в архиве.
+        if on_disk != _sha256(archive_files[rel]):
+            raise InstallError(rel, "sha256 не совпал",
+                               message=f"не удалось записать: {rel} (sha256 не совпал)")
         written.append(rel)
     for rel in plan.get("deleted", []):
         target = root / rel
@@ -466,6 +521,23 @@ def apply_plan(root, archive_files: dict, plan: dict) -> list:
             target.unlink()
         _remove_empty_parents(target.parent, root)
     return written
+
+
+def verify_installed(root, archive_files: dict, installed: list) -> int:
+    """Проверяет sha256 каждого установленного файла на диске. Возвращает число OK."""
+    root = Path(root)
+    for rel in installed:
+        target = root / rel
+        if rel in SELF_FILES:
+            target = target.with_name(target.name + ".new")
+        try:
+            on_disk = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise InstallError(rel, str(exc)) from exc
+        if on_disk != _sha256(archive_files[rel]):
+            raise InstallError(rel, "sha256 не совпал",
+                               message=f"не удалось записать: {rel} (sha256 не совпал после установки)")
+    return len(installed)
 
 
 def rollback(root, backup_dir, plan: dict) -> None:
@@ -542,8 +614,8 @@ def _run_pytest(root) -> int:
     parts = [(process.stdout or "").strip(), (process.stderr or "").strip()]
     output = "\n".join(part for part in parts if part)
 
-    # Полный вывод pytest — в data/logs/update_tests.log.
-    log_path = root / TESTS_LOG
+    # Полный вывод pytest — в data/logs/update_tests.log (UTF-8).
+    log_path = _tests_log_path(root)
     saved = True
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -633,7 +705,7 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
         question = f"записать текущую версию как базовую (sha {_short(new_sha)})"
         if auto or confirm(question):
             write_version(root, new_sha)
-            log_event(f"updater: версия {_short(new_sha)} записана как базовая")
+            log_update(new_sha, "версия записана как базовая")
             print(f"Версия {_short(new_sha)} записана как базовая.")
             return {"status": "base_recorded", "sha": new_sha}
         old_sha = "unknown"
@@ -648,7 +720,7 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
             zip_path = download_archive(repo, new_sha, tmp, max_bytes=max_bytes)
             archive_files = read_archive(zip_path, max_bytes=max_bytes)
         except UpdateError as exc:
-            log_event(f"updater: обновление на {_short(new_sha)} отменено: {exc}")
+            log_update(new_sha, f"обновление отменено: {exc}")
             print(f"Обновление отменено: {exc}")
             return {"status": "failed", "error": str(exc)}
 
@@ -667,8 +739,13 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
             old_requirements = req_path.read_text(encoding="utf-8", errors="replace")
 
         test_code = 1
+        installed = []
         try:
-            apply_plan(root, archive_files, plan)
+            installed = apply_plan(root, archive_files, plan)
+            # После копирования сверяем sha256 каждого установленного файла на диске.
+            checked = verify_installed(root, archive_files, installed)
+            print(f"Установлено файлов: {len(installed)}, проверено: {checked} OK")
+            print(f"Корень проекта: {root.resolve()}")
             requirements_changed = any(
                 rel == "requirements.txt" for rel in plan["new"] + plan["changed"]
             )
@@ -682,19 +759,28 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
                 else:
                     print("Зависимости не устанавливались.")
             test_code = runner(root)
+        except InstallError as exc:
+            # Файл не записался или sha256 не совпал — откат и понятное сообщение.
+            log_update(new_sha, str(exc))
+            print(str(exc))
+            log_update(new_sha, "установка не удалась, выполнен откат")
+            rollback(root, backup_dir, plan)
+            print("Установка не удалась — версия откатана к прежней. version.json не изменён.")
+            return {"status": "rolled_back", "sha": old_sha, "failed_sha": new_sha,
+                    "plan": plan, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 — сбой установки тоже откатываем
             print(f"Ошибка при обновлении: {exc}")
-            log_event(f"updater: ошибка при обновлении на {_short(new_sha)}: {exc!r}")
+            log_update(new_sha, f"ошибка при обновлении: {exc!r}")
             test_code = 1
 
         if test_code != 0:
             rollback(root, backup_dir, plan)
-            log_event(f"updater: тесты/установка не прошли для {_short(new_sha)}, выполнен откат")
+            log_update(new_sha, "тесты/установка не прошли, выполнен откат")
             print("Тесты после обновления не прошли — версия откатана к прежней. version.json не изменён.")
             return {"status": "rolled_back", "sha": old_sha, "failed_sha": new_sha, "plan": plan}
 
         write_version(root, new_sha)
-        log_event(f"updater: Athena обновлена до {_short(new_sha)}")
+        log_update(new_sha, f"Athena обновлена до {_full(new_sha)}")
         print(f"Athena обновлена до {_short(new_sha)}.")
         if any(rel in SELF_FILES for rel in plan["new"] + plan["changed"]):
             print("Новые run.py / core/updater.py вступят в силу при следующем запуске.")

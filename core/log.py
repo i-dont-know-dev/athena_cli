@@ -1,4 +1,4 @@
-"""Простой лог в data/logs/athena.log."""
+"""Простой лог Athena в data/logs/athena.log (UTF-8)."""
 
 from datetime import datetime
 from pathlib import Path
@@ -16,3 +16,12 @@ def log_event(message: str) -> None:
             fh.write(f"[{stamp}] {message}\n")
     except OSError:
         pass
+
+
+def read_log(path=None) -> str:
+    """Читает лог как UTF-8. Нет файла — пустая строка."""
+    target = Path(path) if path is not None else LOG_FILE
+    try:
+        return target.read_text(encoding="utf-8")
+    except OSError:
+        return ""
