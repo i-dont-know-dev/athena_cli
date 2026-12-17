@@ -32,3 +32,13 @@
 {"question": "реши x+5-6, где x=3", "expected": "2"}
 {"question": "реши x=3 x+5-6", "expected": "2"}
 {"question": "сколько будет X+5-6, где x=3", "expected": "2"}
+{"kind": "files", "question": "покажи файлы", "expected": "пусто"}
+{"kind": "files", "question": "создай файл note.txt привет мир", "expected": "записано: note.txt"}
+{"kind": "files", "question": "прочитай файл note.txt", "expected": "привет мир"}
+{"kind": "files", "question": "покажи файлы", "expected": "note.txt"}
+{"kind": "files", "question": "создай файл sub/inner.txt вложенный", "expected": "записано: sub/inner.txt"}
+{"kind": "files", "question": "покажи файлы в папке sub", "expected": "inner.txt"}
+{"kind": "files", "question": "создай файл note.txt новое", "expected": "перезаписано: note.txt", "confirm": true}
+{"kind": "files", "question": "прочитай файл note.txt", "expected": "новое"}
+{"kind": "files", "question": "удали файл sub/inner.txt", "expected": "удалено: sub/inner.txt", "confirm": true}
+{"kind": "files", "question": "прочитай файл ../data/config.json", "expected_contains": "запрещён"}

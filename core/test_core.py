@@ -75,7 +75,9 @@ def test_load_modules_skips_broken_and_registers_good(tmp_path):
 def test_build_registry_common_modules_present():
     registry = build_registry()
     assert "math" in registry.names()
+    assert "files" in registry.names()
     assert registry.get("math")["origin"] == "common"
+    assert registry.get("files")["origin"] == "common"
 
 
 def test_model_modules_override_common(tmp_path):
@@ -95,8 +97,9 @@ def test_model_modules_override_common(tmp_path):
     models = discover_models(tmp_path)
     model = models["my_model"]
     registry = build_registry(model)
-    assert registry.names() == ["math"]
+    assert "math" in registry.names() and "files" in registry.names()
     assert registry.get("math")["origin"] == "model"
+    assert registry.get("files")["origin"] == "common"
     assert registry.get("math")["run"]("x")["result"] == "от модели"
     agent = Agent(models_dir=tmp_path, active_model="my_model")
     assert agent.ask("что-нибудь")["final"] == "от модели"
@@ -121,7 +124,7 @@ def test_repo_models_load_and_switch(tmp_path):
     assert "rules_v0" in agent.models
     assert agent.ask("реши x+3=11")["final"] == "x=8"
     assert agent.ask("сколько будет 2+2")["final"] == "4"
-    assert agent.ask("расскажи анекдот")["final"].startswith("Пока я умею только считать")
+    assert agent.ask("расскажи анекдот")["final"].startswith("Пока я умею считать")
     assert agent.ask("производная x^2")["final"] == "2*x"
     assert agent.set_model("нет_такой") is False
     assert agent.model.name == "rules_v0"
@@ -146,3 +149,29 @@ def test_loop_reports_module_error_to_brain():
     outcome = Agent(active_model="rules_v0").ask("реши 1/0")
     assert outcome["steps"] == 2
     assert outcome["final"].startswith("Не получилось")
+
+
+def test_brain_routes_file_commands_to_files_module(tmp_path, monkeypatch):
+    from core import safety
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.setattr(safety, "WORKSPACE", ws)
+    agent = Agent(active_model="rules_v0")
+
+    assert agent.ask("покажи файлы")["trace"][0]["call"] == "files"
+    assert agent.ask("создай файл notes.txt привет мир")["final"] == "записано: notes.txt"
+    assert agent.ask("прочитай файл notes.txt")["final"] == "привет мир"
+    assert agent.ask("покажи файлы")["final"] == "notes.txt"
+
+    # Удаление без подтверждения (в тесте stdin пуст -> «нет») не срабатывает.
+    outcome = agent.ask("удали файл notes.txt")
+    assert outcome["final"].startswith("Не получилось")
+    assert (ws / "notes.txt").exists()
+
+    # Выход из песочницы через мозг тоже блокируется.
+    outcome = agent.ask("прочитай файл ../data/config.json")
+    assert "запрещён" in outcome["final"]
+
+    # Математика по-прежнему работает.
+    assert agent.ask("реши x+3=11")["final"] == "x=8"

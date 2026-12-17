@@ -1,0 +1,13 @@
+{
+  "name": "files",
+  "version": "0.1.0",
+  "description": "Файлы в песочнице workspace/: list, read, write, delete. Перезапись и удаление только после подтверждения (y/n).",
+  "actions": ["list", "read", "write", "delete"],
+  "examples": [
+    "list",
+    "list sub",
+    "read notes.txt",
+    "write notes.txt привет мир",
+    "delete old.txt"
+  ]
+}
