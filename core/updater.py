@@ -145,34 +145,48 @@ def _content_length(response):
         return None
 
 
+def archive_urls(repo: str, sha: str) -> list:
+    """URL архива по sha: основной и запасной (codeload — тот же архив)."""
+    return [
+        f"https://github.com/{repo}/archive/{sha}.zip",
+        f"https://codeload.github.com/{repo}/zip/{sha}",
+    ]
+
+
 def download_archive(repo: str, sha: str, dest_dir, max_bytes=MAX_ARCHIVE_BYTES) -> Path:
-    """Скачивает https://github.com/{repo}/archive/{sha}.zip с лимитом размера."""
-    url = f"https://github.com/{repo}/archive/{sha}.zip"
-    request = Request(url, headers={"User-Agent": "athena-updater"})
+    """Скачивает архив по sha с лимитом размера; при 404 пробует запасной URL."""
     target = Path(dest_dir) / f"{sha}.zip"
     too_big = UpdateError(f"архив больше лимита {_mb(max_bytes)} МБ")
-    try:
-        with urlopen(request, timeout=TIMEOUT) as response:
-            length = _content_length(response)
-            if length is not None and length > max_bytes:
-                raise too_big
-            total = 0
-            with target.open("wb") as fh:
-                while True:
-                    chunk = response.read(64 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise too_big
-                    fh.write(chunk)
-    except HTTPError as exc:
-        raise UpdateError(f"не удалось скачать архив: HTTP {exc.code}") from exc
-    except (URLError, TimeoutError) as exc:
-        raise UpdateError(f"не удалось скачать архив: {exc}") from exc
-    except OSError as exc:
-        raise UpdateError(f"не удалось сохранить архив: {exc}") from exc
-    return target
+    last_error = None
+    for url in archive_urls(repo, sha):
+        request = Request(url, headers={"User-Agent": "athena-updater"})
+        try:
+            with urlopen(request, timeout=TIMEOUT) as response:
+                length = _content_length(response)
+                if length is not None and length > max_bytes:
+                    raise too_big
+                total = 0
+                with target.open("wb") as fh:
+                    while True:
+                        chunk = response.read(64 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise too_big
+                        fh.write(chunk)
+            return target
+        except HTTPError as exc:
+            # 404 на основном URL (например, приватный репозиторий) — пробуем запасной.
+            last_error = UpdateError(f"не удалось скачать архив: HTTP {exc.code}")
+            if exc.code == 404:
+                continue
+            raise last_error from exc
+        except (URLError, TimeoutError) as exc:
+            raise UpdateError(f"не удалось скачать архив: {exc}") from exc
+        except OSError as exc:
+            raise UpdateError(f"не удалось сохранить архив: {exc}") from exc
+    raise last_error or UpdateError("не удалось скачать архив")
 
 
 # ---------- архив и план ----------

@@ -690,3 +690,47 @@ def test_self_files_are_detected_and_not_written_in_place(tmp_path):
     assert (project / "run.py").read_text(encoding="utf-8") == _old_files()["run.py"]  # старый на месте
     assert (project / "run.py.new").read_text(encoding="utf-8") == _base_files()["run.py"]
     assert (project / "core" / "updater.py.new").is_file()
+
+
+# ---------- 17. запасной URL архива (codeload) ----------
+
+def test_archive_falls_back_to_codeload_on_404(tmp_path, monkeypatch):
+    """Основной URL архива отдал 404 — качаем тот же архив по sha с codeload."""
+    project = _make_project(tmp_path)
+    zip_data = _zip_bytes(_base_files())
+    urls = []
+
+    def fake_urlopen(request, timeout=None):
+        url = request.full_url
+        urls.append(url)
+        if "api.github.com" in url:
+            return FakeResponse(json.dumps({"sha": NEW_SHA, "commit": {"message": "m"}}).encode())
+        if url.startswith("https://github.com/"):
+            raise HTTPError(url, 404, "Not Found", {}, None)
+        return FakeResponse(zip_data, headers={"Content-Length": str(len(zip_data))})
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "updated"
+    assert any("codeload.github.com" in u and u.endswith(NEW_SHA) for u in urls)
+    assert (project / "README.md").read_text(encoding="utf-8") == "новый readme\n"
+
+
+def test_archive_both_urls_404_fails_cleanly(tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+
+    def fake_urlopen(request, timeout=None):
+        url = request.full_url
+        if "api.github.com" in url:
+            return FakeResponse(json.dumps({"sha": NEW_SHA, "commit": {"message": "m"}}).encode())
+        raise HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "failed"
+    assert "404" in result["error"]
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
