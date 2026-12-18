@@ -4,8 +4,11 @@
   "fetch <url>"       — скачать страницу и вернуть очищенный текст (без HTML и скриптов)
   "fetch <номер>"     — повторить недавно открытую страницу (номер из ответа search)
   "search <запрос>"   — поиск: ddgs (бэкенды из data/config.json: yahoo, bing,
-                        brave, duckduckgo, mojeek), затем Wikipedia API,
-                        затем Brave Search API (если задан BRAVE_API_KEY)
+                        brave, duckduckgo, mojeek; бэкенды, которых нет в
+                        установленной ddgs, пропускаются), затем Wikipedia API,
+                        затем Brave Search API (если задан BRAVE_API_KEY).
+                        Ссылки проверяет safe_url; если у источника все ссылки
+                        отброшены — пробуем следующий и пишем причины отказа.
 
 Все адреса проходят через core.safety.safe_url() до запроса и после каждого
 редиректа: localhost, домашние сети и хитрые записи IP запрещены.
@@ -327,9 +330,14 @@ def _sanitize(text: str, *secrets) -> str:
 
 def _row(title, href, body) -> dict:
     """Одна строка результата: заголовок, адрес, описание (не больше 300 символов)."""
+    link = str(href or "").strip()
+    if link.startswith("//") and not link.startswith("///"):
+        link = "https:" + link  # протокол-относительная ссылка поисковика
+    elif link.lower().startswith("www."):
+        link = "https://" + link  # голый домен без схемы
     return {
         "title": " ".join(str(title or "").split()),
-        "href": str(href or "").strip(),
+        "href": link,
         "body": " ".join(str(body or "").split())[:BODY_LIMIT],
     }
 
@@ -371,9 +379,32 @@ def _mark_backend_failed(name: str) -> None:
 
 
 def _is_relative_href(href: str) -> bool:
-    """True для относительной ссылки (\\"/go/v1/...\\", \\"/url?q=...\\") или без неё."""
+    """True для ссылки без схемы (\\"/go/v1/...\\", \\"/url?q=...\\") или без неё.
+
+    file:// и прочие схемы не считаем «относительными»: их покажет проверка
+    safe_url как «не http/https», чтобы причина отказа была видна.
+    """
     href = (href or "").strip()
-    return not href.lower().startswith(("http://", "https://"))
+    if not href:
+        return True
+    return "://" not in href
+
+
+def _ddgs_text_backends(ddgs) -> set:
+    """Бэкенды text, которые есть в установленной ddgs (без disabled/fallback).
+
+    В ddgs 9.16.1 бэкенда bing среди text нет: запрос backend="bing" молча
+    уводит библиотеку в backend="auto" (случайные движки). Такой бэкенд
+    пропускаем с понятной заметкой, чтобы не получить чужие источники.
+    Подмену ddgs в тестах и бенчмарке не фильтруем (у неё нет списка движков).
+    """
+    if getattr(ddgs, "__name__", "") != "ddgs":
+        return set()
+    try:
+        module = importlib.import_module("ddgs.engines")
+        return set((module.ENGINES.get("text") or {}).keys())
+    except Exception:  # noqa: BLE001 — нет доступа к списку: доверяем ddgs
+        return set()
 
 
 def _ddgs_backend_reason(exc: Exception) -> str:
@@ -405,12 +436,17 @@ def _search_ddgs(query: str) -> list:
 
     failed = _failed_backends()
     backends = _configured_backends()
+    available = _ddgs_text_backends(ddgs)
     notes = []
     tries = 0
     last_attempt = None
     for backend in backends:
         if backend in failed:
             notes.append(f"ddgs[{backend}]: пропущен (не сработал меньше 10 минут назад)")
+            continue
+        if available and backend.lower() not in available:
+            # Такого бэкенда нет (или он отключён): ddgs ушёл бы в backend="auto".
+            notes.append(f"ddgs[{backend}]: нет в установленной ddgs, пропущен")
             continue
         if tries >= MAX_BACKEND_TRIES:
             break
@@ -546,6 +582,7 @@ def _encode_url(url: str) -> str:
         return url
     try:
         parts = urlsplit(url)
+        port = parts.port  # битый порт (например ":abc") — ValueError
     except ValueError:
         return url
     if "://" not in url:
@@ -553,16 +590,20 @@ def _encode_url(url: str) -> str:
     scheme = parts.scheme.lower()
     netloc = parts.netloc
     if parts.hostname:
-        try:
-            host = parts.hostname.encode("idna").decode("ascii")
-        except (UnicodeError, ValueError):
-            host = parts.hostname
+        host = parts.hostname
+        if ":" in host:
+            # IPv6-литерал: без квадратных скобок адрес не разобрать.
+            host = f"[{host}]"
+        else:
+            try:
+                host = host.encode("idna").decode("ascii")
+            except (UnicodeError, ValueError):
+                pass
         # userinfo (если есть) и порт сохраняем как были.
         userinfo = ""
         if "@" in netloc:
             userinfo = netloc.rsplit("@", 1)[0] + "@"
-        port = f":{parts.port}" if parts.port else ""
-        netloc = f"{userinfo}{host}{port}"
+        netloc = f"{userinfo}{host}{f':{port}' if port else ''}"
     path = quote(parts.path, safe=PATH_SAFE)
     query = quote(parts.query, safe=QUERY_SAFE)
     fragment = quote(parts.fragment, safe=PATH_SAFE)
@@ -578,12 +619,77 @@ def _remember_url(link: str) -> None:
     LAST_URLS.append(link)
 
 
+# Сети VPN/прокси в режиме fake-IP (Clash, sing-box): DNS отдаёт 198.18.x.x/198.19.x.x.
+FAKE_IP = re.compile(r"\(198\.(?:18|19)\.")
+
+
+def _reject_reason(exc: Exception) -> str:
+    """Короткая причина, по которой ссылка не прошла safe_url."""
+    text = str(exc).lower()
+    if "не удалось найти адрес" in text:
+        return "адрес не найден в DNS"
+    if "локальн" in text or "служебн" in text or "приватн" in text:
+        if FAKE_IP.search(text):
+            return "локальная сеть (198.18.x.x — похоже на VPN fake-IP)"
+        return "локальная сеть"
+    if "разрешены только http" in text:
+        return "не http/https"
+    if "пробелы" in text:
+        return "пробелы в адресе"
+    if "нет адреса сайта" in text or "пустой url" in text:
+        return "нет адреса сайта"
+    if "не удалось разобрать" in text or "недопустимый адрес" in text:
+        return "недопустимый адрес"
+    return "недопустимая ссылка"
+
+
+def _reasons_text(reasons: dict) -> str:
+    """Причины отказа одной строкой: «локальная сеть — 2, адрес не найден в DNS — 1»."""
+    return ", ".join(f"{reason} — {count}" for reason, count in reasons.items())
+
+
+def _select_rows(found):
+    """Отбирает строки для показа: кодирует ссылки и проверяет safe_url.
+
+    Возвращает (пригодные строки, сколько отброшено, причины отказов).
+    """
+    picked = []
+    seen = set()
+    skipped = 0
+    reasons = {}
+    for row in found or []:
+        if len(picked) >= MAX_RESULTS:
+            break
+        title = row.get("title") or ""
+        href = row.get("href") or ""
+        body = row.get("body") or ""
+        if not title or not href:
+            continue
+        # Кириллица в пути и домене -> %XX и punycode, иначе запрос не уйдёт.
+        href = _encode_url(href)
+        try:
+            # Ссылка из чужого поиска: только http/https и только публичный адрес.
+            safety.safe_url(href)
+        except safety.UrlError as exc:
+            skipped += 1
+            reason = _reject_reason(exc)
+            reasons[reason] = reasons.get(reason, 0) + 1
+            continue
+        if href in seen:
+            continue
+        seen.add(href)
+        picked.append((title, href, body))
+    return picked, skipped, reasons
+
+
 def search(query: str) -> str:
     """Ищет в интернете и возвращает нумерованный список без недопустимых ссылок.
 
     Источники по очереди: ddgs -> Wikipedia API -> Brave Search API (если задан
     BRAVE_API_KEY). В ответе видно, какой источник сработал и почему не сработали
     предыдущие. Каждая ссылка проходит safe_url; недопустимые отбрасываются.
+    Если у источника все ссылки отброшены — пробуем следующий источник и
+    показываем, сколько каких ссылок отброшено и почему.
     """
     query = (query or "").strip()
     if not query:
@@ -593,7 +699,8 @@ def search(query: str) -> str:
 
     notes = []
     source = ""
-    found = []
+    picked = []
+    skipped = 0
     for name, function in SEARCH_SOURCES:
         try:
             found = function(query)
@@ -606,10 +713,16 @@ def search(query: str) -> str:
         except Exception as exc:  # noqa: BLE001 — сбой источника не роняет поиск
             notes.append(f"{name}: {_sanitize_all('ошибка (' + type(exc).__name__ + ')')}")
             continue
-        if found:
-            source = name
-            break
-        notes.append(f"{name}: пустой ответ")
+        if not found:
+            notes.append(f"{name}: пустой ответ")
+            continue
+        picked, skipped, reasons = _select_rows(found)
+        if not picked:
+            notes.append(f"{name}: все ссылки отброшены проверкой безопасного адреса"
+                         f" ({_reasons_text(reasons)})")
+            continue
+        source = name
+        break
 
     if not source:
         message = "; ".join(notes) if notes else "поиск не дал результатов"
@@ -617,39 +730,14 @@ def search(query: str) -> str:
         raise ValueError(f"поиск не дал результатов: {message}")
 
     lines = []
-    skipped = 0
-    shown = 0
-    seen = set()
-    for row in found:
-        if shown >= MAX_RESULTS:
-            break
-        title, href, body = row["title"], row["href"], row["body"]
-        if not title or not href:
-            continue
-        # Кириллица в пути и домене -> %XX и punycode, иначе запрос не уйдёт.
-        href = _encode_url(href)
-        try:
-            # Ссылка из чужого поиска: только http/https и только публичный адрес.
-            safety.safe_url(href)
-        except safety.UrlError:
-            skipped += 1
-            continue
-        if href in seen:
-            continue
-        seen.add(href)
-        shown += 1
-        lines.append(f"{shown}. {title} — {href}")
+    for index, (title, href, body) in enumerate(picked, start=1):
+        lines.append(f"{index}. {title} — {href}")
         if body:
             lines.append(f"   {body}")
         _remember_url(href)
 
-    if not shown:
-        message = "все ссылки отброшены проверкой безопасного адреса" if skipped \
-            else "поиск не дал результатов"
-        log_event(f"web: поиск ({source}) без пригодных результатов")
-        raise ValueError(message)
     if skipped:
-        lines.append(f"Пропущено недопустимых ссылок: {skipped}")
+        lines.append(f"Пропущено недопустимых ссылок: {skipped} ({_reasons_text(reasons)})")
     # Причины неудач: заметки ddgs (если ddgs ответил не с первого бэкенда) + шаги.
     if source == "ddgs":
         lines.extend(DDGS_NOTES)

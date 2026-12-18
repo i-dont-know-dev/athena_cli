@@ -690,7 +690,8 @@ def test_search_skips_localhost_and_private_links(search_env):
     assert "1. Хороший сайт — https://example.com/good" in result
     for bad in ("localhost", "192.168.0.1", "file://", "2130706433"):
         assert bad not in result
-    assert "Пропущено недопустимых ссылок: 3" in result  # localhost, 192.168.0.1, 2130706433
+    # localhost, 192.168.0.1, file://, 2130706433 — и причины видны.
+    assert "Пропущено недопустимых ссылок: 4 (локальная сеть — 3, не http/https — 1)" in result
     assert web_module.LAST_URLS == ["https://example.com/good"]
 
 
@@ -1201,3 +1202,139 @@ def test_search_result_with_cyrillic_link_is_encoded(search_env):
     result = run("search кошка")["result"]
     assert "1. Кошка — https://ru.wikipedia.org/wiki/%D0%9A%D0%BE%D1%88%D0%BA%D0%B0" in result
     assert web_module.LAST_URLS == ["https://ru.wikipedia.org/wiki/%D0%9A%D0%BE%D1%88%D0%BA%D0%B0"]
+
+
+# ---------- этап 9: «все ссылки отброшены проверкой безопасного адреса» ----------
+
+def test_search_ddgs_rejected_links_fall_back_to_wikipedia_with_reasons(search_env, wiki_net):
+    """Все ссылки ddgs отброшены (ссылки на localhost) -> идём к Wikipedia и пишем причины."""
+    search_env.results = [
+        {"title": "Локальный админ", "href": "http://localhost/admin", "body": ""},
+        {"title": "Роутер", "href": "http://192.168.0.1/", "body": ""},
+    ]
+    wiki_net.pages[web_module._wikipedia_url("погода Львов")] = FakeResponse(json.dumps(
+        ["погода Львов", ["Погода во Львове"], ["Прогноз погоды."],
+         ["https://ru.wikipedia.org/wiki/Погода"]]
+    ))
+
+    response = run("search погода Львов")
+
+    assert response["ok"] is True, response["error"]
+    result = response["result"]
+    assert "1. Погода во Львове — https://ru.wikipedia.org/wiki/%D0%9F%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0" in result
+    assert "ddgs: все ссылки отброшены проверкой безопасного адреса" in result
+    assert "локальная сеть — 2" in result
+    assert "Источник: wikipedia" in result
+
+
+def test_search_all_links_rejected_shows_count_and_reasons(search_env, wiki_net, monkeypatch):
+    """Все источники без пригодных ссылок -> понятная ошибка с причинами."""
+    def fake_dns(host, port, type=None):
+        if host == "no-such-host.example":
+            raise socket.gaierror("Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port or 80))]
+
+    monkeypatch.setattr(web_module.safety, "_getaddrinfo", fake_dns)
+    search_env.results = [
+        {"title": "Локальный", "href": "http://127.0.0.1/", "body": ""},
+        {"title": "Не http", "href": "file:///etc/passwd", "body": ""},
+        {"title": "Не в DNS", "href": "https://no-such-host.example/", "body": ""},
+    ]
+    wiki_net.pages[web_module._wikipedia_url("тест")] = FakeResponse(
+        json.dumps(["тест", ["Локальный"], ["x"], ["http://192.168.0.1/"]])
+    )
+
+    response = run("search тест")
+
+    assert response["ok"] is False
+    error = response["error"]
+    assert "все ссылки отброшены проверкой безопасного адреса" in error
+    assert "локальная сеть — 1" in error
+    assert "не http/https — 1" in error
+    assert "адрес не найден в DNS — 1" in error
+    assert "wikipedia: все ссылки отброшены проверкой безопасного адреса" in error
+
+
+def test_search_fake_ip_vpn_hint_in_reason(search_env, wiki_net, monkeypatch):
+    """VPN fake-IP (198.18.x.x) подсказывается в причине отказа ссылок."""
+    def fake_dns(host, port, type=None):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.5", port or 80))]
+
+    monkeypatch.setattr(web_module.safety, "_getaddrinfo", fake_dns)
+    search_env.results = [{"title": "Погода", "href": "https://sinoptik.ua/", "body": ""}]
+    wiki_net.pages[web_module._wikipedia_url("погода Львов")] = FakeResponse("[]")
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+
+    response = run("search погода Львов")
+
+    assert response["ok"] is False
+    assert "198.18.x.x" in response["error"]
+    assert "похоже на VPN fake-IP" in response["error"]
+
+
+def test_search_skips_backends_missing_in_installed_ddgs(search_env, monkeypatch):
+    """Бэкенда bing нет в ddgs 9.16.1 (он увёл бы в auto) — пропускаем с заметкой."""
+    search_env.by_backend = {
+        "brave": [{"title": "Brave тут", "href": "https://example.com/brave", "body": ""}]
+    }
+    seen = []
+
+    class FakeEnginesModule:
+        ENGINES = {"text": {"yahoo": object(), "brave": object(), "duckduckgo": object()}}
+
+    real_import = web_module.importlib.import_module
+
+    def fake_import(name, *args, **kwargs):
+        if name == "ddgs.engines":
+            return FakeEnginesModule
+        return real_import(name, *args, **kwargs)
+
+    real_ddgs_module = web_module._ddgs_module
+
+    def fake_ddgs_module():
+        module = real_ddgs_module()
+        module.__name__ = "ddgs"  # как настоящий модуль, чтобы фильтр бэкендов работал
+        real_text = module.DDGS.text
+
+        def text(self, query, **kwargs):
+            seen.append(kwargs.get("backend"))
+            return real_text(self, query, **kwargs)
+
+        module.DDGS.text = text
+        return module
+
+    monkeypatch.setattr(web_module.importlib, "import_module", fake_import)
+    monkeypatch.setattr(web_module, "_ddgs_module", fake_ddgs_module)
+
+    response = run("search тест")
+
+    assert response["ok"] is True, response["error"]
+    assert "bing" not in seen  # в ddgs его нет — не запрашиваем
+    assert "ddgs[bing]: нет в установленной ddgs, пропущен" in response["result"]
+    assert "1. Brave тут — https://example.com/brave" in response["result"]
+
+
+def test_search_protocol_relative_and_bare_www_links_are_fixed(search_env):
+    """Ссылки вида //host/... и www.host/... из поиска превращаются в https://."""
+    search_env.results = [
+        {"title": "Протокол-относительная", "href": "//example.com/one", "body": ""},
+        {"title": "Без схемы", "href": "www.example.com/two", "body": ""},
+    ]
+
+    response = run("search тест")
+
+    assert response["ok"] is True, response["error"]
+    assert "1. Протокол-относительная — https://example.com/one" in response["result"]
+    assert "2. Без схемы — https://www.example.com/two" in response["result"]
+
+
+def test_encode_url_keeps_brackets_for_ipv6_and_survives_bad_port():
+    """IPv6-литерал сохраняет скобки, битый порт не роняет кодирование."""
+    assert web_module._encode_url("https://[2606:4700::1]/x") == "https://[2606:4700::1]/x"
+    assert web_module._encode_url("https://example.com:abc/x") == "https://example.com:abc/x"
+
+
+def test_safe_url_bad_port_is_url_error_not_crash():
+    """Битый порт в адресе — UrlError (ссылка отбрасывается), а не падение поиска."""
+    with pytest.raises(UrlError):
+        safe_url("https://example.com:abc/", resolve=lambda *a, **k: [])

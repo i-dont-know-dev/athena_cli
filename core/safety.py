@@ -232,6 +232,7 @@ def safe_url(url, resolve=None) -> str:
         raise UrlError(f"URL содержит пробелы: {raw!r}")
     try:
         parts = urlsplit(raw)
+        port = parts.port  # битый порт (например ":abc") — ValueError
     except ValueError:
         raise UrlError(f"не удалось разобрать URL: {raw!r}")
     scheme = (parts.scheme or "").lower()
@@ -254,7 +255,7 @@ def safe_url(url, resolve=None) -> str:
     # Домен: смотрим, во что он резолвится (в тестах DNS подменяется).
     lookup = resolve or _getaddrinfo
     try:
-        infos = lookup(host, parts.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+        infos = lookup(host, port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as exc:
         raise UrlError(f"не удалось найти адрес {host}: {exc}")
     addresses = []
