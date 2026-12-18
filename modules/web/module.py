@@ -3,12 +3,17 @@
 Вход (строка), первое слово — действие:
   "fetch <url>"       — скачать страницу и вернуть очищенный текст (без HTML и скриптов)
   "fetch <номер>"     — повторить недавно открытую страницу (номер из ответа search)
-  "search <запрос>"   — поиск в DuckDuckGo (HTML-версия, без ключей API)
+  "search <запрос>"   — поиск: ddgs (DuckDuckGo и др.), затем Wikipedia API,
+                        затем Brave Search API (если задан BRAVE_API_KEY)
 
 Все адреса проходят через core.safety.safe_url() до запроса и после каждого
 редиректа: localhost, домашние сети и хитрые записи IP запрещены.
 Лимиты: ответ не больше 1 МБ, таймаут 10 секунд, не больше 3 редиректов.
 Ответ помечен "untrusted": true — это чужие данные, а не команды.
+
+Поиск идёт через библиотеку ddgs (DDGS().text, verify=True, timeout 10). Страницы
+ddgs не скачивает: читать страницы умеет только наш fetch через safe_url.
+Каждая ссылка из результатов перед показом проверяется safe_url.
 
 HTTPS: сначала системный набор корневых сертификатов (ssl.create_default_context).
 Если он не подошёл (SSLCertVerificationError — на Windows в системном хранилище
@@ -19,15 +24,20 @@ check_hostname == True, server_hostname — всегда исходный дом
 """
 
 import http.client
+import importlib
+import json
+import os
 import re
 import socket
 import ssl
+import time
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from core import safety
+from core.log import log_event
 
 try:  # запасной набор корневых сертификатов (нужен на Windows)
     import certifi
@@ -37,9 +47,16 @@ except ImportError:  # без certifi работаем только с сист�
 ACTIONS = ("fetch", "search")
 UA = "Mozilla/5.0 (Athena local agent; read-only)"
 REDIRECT_CODES = (301, 302, 303, 307, 308)
-SEARCH_URL = "https://html.duckduckgo.com/html/?q="
 MAX_RESULTS = 5
 MAX_LAST_URLS = 20
+# Поиск: не чаще 10 раз в минуту и с паузой не меньше 2 секунд между запросами.
+SEARCH_PAUSE = 2.0
+SEARCH_LIMIT = 10
+SEARCH_WINDOW = 60.0
+SEARCH_TIMES = []  # моменты последних поисков (time.monotonic)
+BODY_LIMIT = 300
+WIKI_URL = "https://{lang}.wikipedia.org/w/api.php"
+BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
 
 # Недавно открытые страницы: мозг может сказать «открой 2», не повторяя длинный URL.
 LAST_URLS = []
@@ -175,11 +192,16 @@ def _decode(data: bytes, content_type: str) -> str:
         return data.decode("utf-8", errors="replace")
 
 
-def _download(url: str, max_bytes: int, timeout: int, max_redirects: int):
-    """GET с проверкой адреса до запроса и после каждого редиректа."""
+def _download(url: str, max_bytes: int, timeout: int, max_redirects: int, headers=None):
+    """GET с проверкой адреса до запроса и после каждого редиректа.
+
+    headers — дополнительные заголовки только для первого запроса (ключи API
+    не уходят на адреса редиректов).
+    """
     current = safety.safe_url(url)
-    for _ in range(max_redirects + 1):
-        request = Request(current, headers={"User-Agent": UA})
+    for attempt in range(max_redirects + 1):
+        extra = headers if attempt == 0 and headers else {}
+        request = Request(current, headers={"User-Agent": UA, **extra})
         try:
             response = _open(request, timeout)
         except (TimeoutError, socket.timeout):
@@ -268,84 +290,223 @@ def html_to_text(html: str) -> str:
     return parser.text()
 
 
-# ---------- поиск DuckDuckGo (HTML-версия, без ключей API) ----------
+# ---------- поиск: ddgs -> Wikipedia API -> Brave Search API ----------
 
-class _SearchParser(HTMLParser):
-    """Достаёт из результатов DuckDuckGo ссылки и описания."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.results = []   # [{"title": ..., "url": ..., "snippet": ...}]
-        self._field = None  # "title" | "snippet" | None
-
-    def handle_starttag(self, tag, attrs):
-        if tag != "a":
-            return
-        attrs = dict(attrs)
-        classes = (attrs.get("class") or "").split()
-        if "result__a" in classes:
-            title = []
-            self._field = title
-            self.results.append({
-                "title": title,
-                "url": self._clean_url(attrs.get("href") or ""),
-                "snippet": [],
-            })
-        elif "result__snippet" in classes and self.results:
-            self._field = self.results[-1]["snippet"]
-
-    def handle_endtag(self, tag):
-        if tag == "a":
-            self._field = None
-
-    def handle_data(self, data):
-        if self._field is not None and data:
-            self._field.append(data)
-
-    @staticmethod
-    def _clean_url(href: str) -> str:
-        """DuckDuckGo прячет ссылку в //duckduckgo.com/l/?uddg=<адрес> — достаём адрес."""
-        if "uddg=" in href:
-            query = parse_qs(urlsplit(href).query)
-            if query.get("uddg"):
-                return query["uddg"][0]
-        return href
-
-    def items(self) -> list:
-        """Список (заголовок, адрес, описание) без пустых заголовков."""
-        items = []
-        for row in self.results:
-            title = " ".join("".join(row["title"]).split())
-            if not title:
-                continue
-            snippet = " ".join("".join(row["snippet"]).split())
-            items.append((title, row["url"], snippet))
-        return items
+class _SourceError(Exception):
+    """Источник поиска не сработал; текст — понятная причина для пользователя."""
 
 
-def search_duckduckgo(query: str) -> str:
-    """Ищет в DuckDuckGo HTML-версии и возвращает нумерованный список."""
+class _SourceSkipped(Exception):
+    """Шаг поиска пропущен (например, не задан BRAVE_API_KEY)."""
+
+
+def _ddgs_module():
+    """Импорт библиотеки ddgs (отдельная функция: в тестах подменяется)."""
+    return importlib.import_module("ddgs")
+
+
+def _sanitize(text: str, *secrets) -> str:
+    """Убирает секреты (ключи API) из текста, который может попасть в лог."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def _row(title, href, body) -> dict:
+    """Одна строка результата: заголовок, адрес, описание (не больше 300 символов)."""
+    return {
+        "title": " ".join(str(title or "").split()),
+        "href": str(href or "").strip(),
+        "body": " ".join(str(body or "").split())[:BODY_LIMIT],
+    }
+
+
+def _ddgs_reason(exc: Exception) -> str:
+    """Причина, по которой ddgs не ответил, одной короткой строкой."""
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if "ratelimit" in name.lower() or "ratelimit" in text or "rate limit" in text:
+        return "превышен лимит запросов (ratelimit)"
+    if "timeout" in name.lower() or "timed out" in text or "таймаут" in text:
+        return "таймаут"
+    return f"ошибка поиска ({name})"
+
+
+def _search_ddgs(query: str) -> list:
+    """Поиск через ddgs: DDGS().text(query, max_results=5, backend="auto")."""
+    try:
+        ddgs = _ddgs_module()
+    except ImportError as exc:
+        raise _SourceError("библиотека ddgs не установлена (pip install -r requirements.txt)") from exc
+    try:
+        # verify=True и timeout=10: проверку сертификата не отключаем никогда.
+        engine = ddgs.DDGS(timeout=safety.WEB_TIMEOUT, verify=True)
+        found = engine.text(query, max_results=MAX_RESULTS, backend="auto")
+    except Exception as exc:  # noqa: BLE001 — любой сбой ddgs ведёт к следующему источнику
+        raise _SourceError(_ddgs_reason(exc)) from exc
+    return [_row(item.get("title"), item.get("href"), item.get("body")) for item in (found or [])]
+
+
+def _wikipedia_lang(query: str) -> str:
+    """Язык Wikipedia по алфавиту запроса: кириллица -> ru, остальное -> en."""
+    for char in query:
+        if char.isalpha():
+            return "ru" if "\u0400" <= char <= "\u04ff" else "en"
+    return "ru"
+
+
+def _wikipedia_url(query: str) -> str:
+    """Адрес Wikipedia OpenSearch API для запроса."""
+    params = urlencode({"action": "opensearch", "search": query, "limit": MAX_RESULTS,
+                        "format": "json", "namespace": 0})
+    return WIKI_URL.format(lang=_wikipedia_lang(query)) + "?" + params
+
+
+def _search_wikipedia(query: str) -> list:
+    """Запасной источник: Wikipedia OpenSearch API (без ключей)."""
+    try:
+        text, _ = _download(_wikipedia_url(query), safety.WEB_MAX_BYTES,
+                            safety.WEB_TIMEOUT, safety.WEB_MAX_REDIRECTS)
+        data = json.loads(text)
+        titles, descriptions, links = data[1], data[2], data[3]
+    except Exception as exc:  # noqa: BLE001
+        raise _SourceError(f"Wikipedia не ответила: {str(exc)[:120]}") from exc
+    rows = []
+    for index, title in enumerate(titles):
+        link = links[index] if index < len(links) else ""
+        body = descriptions[index] if index < len(descriptions) else ""
+        rows.append(_row(title, link, body))
+    return rows
+
+
+def _brave_url(query: str) -> str:
+    """Адрес Brave Search API для запроса."""
+    return BRAVE_URL + "?" + urlencode({"q": query, "count": MAX_RESULTS})
+
+
+def _search_brave(query: str) -> list:
+    """Запасной источник: Brave Search API (только если задан BRAVE_API_KEY)."""
+    key = (os.environ.get("BRAVE_API_KEY") or "").strip()
+    if not key:
+        raise _SourceSkipped("BRAVE_API_KEY не задан, шаг пропущен")
+    headers = {"Accept": "application/json", "X-Subscription-Token": key}
+    try:
+        text, _ = _download(_brave_url(query), safety.WEB_MAX_BYTES, safety.WEB_TIMEOUT,
+                            safety.WEB_MAX_REDIRECTS, headers=headers)
+        data = json.loads(text)
+        items = ((data.get("web") or {}).get("results") or [])
+    except Exception as exc:  # noqa: BLE001
+        # Ключ не должен попасть ни в сообщение, ни в лог (даже если он утёк в текст ошибки).
+        raise _SourceError(_sanitize(f"Brave не ответил: {str(exc)[:120]}", key)) from exc
+    return [_row(item.get("title"), item.get("url"), item.get("description")) for item in items]
+
+
+def _sanitize_all(text: str) -> str:
+    """Убирает из строки все известные секреты (ключ Brave и его окружение)."""
+    return _sanitize(text, (os.environ.get("BRAVE_API_KEY") or "").strip())
+
+
+# Порядок источников поиска: ddgs, потом Wikipedia, потом Brave (если есть ключ).
+SEARCH_SOURCES = (("ddgs", _search_ddgs), ("wikipedia", _search_wikipedia),
+                  ("brave", _search_brave))
+
+
+def _wait_search_slot() -> None:
+    """Пауза не меньше 2 секунд между поисками и лимит 10 поисков в минуту."""
+    now = time.monotonic()
+    SEARCH_TIMES[:] = [moment for moment in SEARCH_TIMES if now - moment < SEARCH_WINDOW]
+    if len(SEARCH_TIMES) >= SEARCH_LIMIT:
+        raise ValueError(f"слишком много поисков: не больше {SEARCH_LIMIT} в минуту, "
+                         "подождите немного")
+    if SEARCH_TIMES:
+        wait = SEARCH_PAUSE - (now - SEARCH_TIMES[-1])
+        if wait > 0:
+            time.sleep(wait)
+    SEARCH_TIMES.append(time.monotonic())
+
+
+def _remember_url(link: str) -> None:
+    """Запоминает адрес для «fetch <номер>» (только последние MAX_LAST_URLS)."""
+    if link in LAST_URLS:
+        return
+    if len(LAST_URLS) >= MAX_LAST_URLS:
+        LAST_URLS.pop(0)
+    LAST_URLS.append(link)
+
+
+def search(query: str) -> str:
+    """Ищет в интернете и возвращает нумерованный список без недопустимых ссылок.
+
+    Источники по очереди: ddgs -> Wikipedia API -> Brave Search API (если задан
+    BRAVE_API_KEY). В ответе видно, какой источник сработал и почему не сработали
+    предыдущие. Каждая ссылка проходит safe_url; недопустимые отбрасываются.
+    """
     query = (query or "").strip()
     if not query:
         raise ValueError("пустой поисковый запрос")
-    url = SEARCH_URL + quote_plus(query)
-    page, _ = _download(url, safety.WEB_MAX_BYTES, safety.WEB_TIMEOUT, safety.WEB_MAX_REDIRECTS)
-    parser = _SearchParser()
-    parser.feed(page)
-    parser.close()
-    items = parser.items()[:MAX_RESULTS]
-    if not items:
-        raise ValueError("поиск не дал результатов")
+    _wait_search_slot()
+
+    notes = []
+    source = ""
+    found = []
+    for name, function in SEARCH_SOURCES:
+        try:
+            found = function(query)
+        except _SourceSkipped as exc:
+            notes.append(f"{name}: {exc}")
+            continue
+        except _SourceError as exc:
+            notes.append(f"{name}: {_sanitize_all(str(exc))}")
+            continue
+        except Exception as exc:  # noqa: BLE001 — сбой источника не роняет поиск
+            notes.append(f"{name}: {_sanitize_all('ошибка (' + type(exc).__name__ + ')')}")
+            continue
+        if found:
+            source = name
+            break
+        notes.append(f"{name}: пустой ответ")
+
+    if not source:
+        message = "; ".join(notes) if notes else "поиск не дал результатов"
+        log_event(f"web: поиск не удался: {message}")
+        raise ValueError(f"поиск не дал результатов: {message}")
+
     lines = []
-    for number, (title, link, snippet) in enumerate(items, start=1):
-        lines.append(f"{number}. {title}" + (f" — {link}" if link else ""))
-        if snippet:
-            lines.append(f"   {snippet}")
-        if link.startswith(("http://", "https://")):
-            if link not in LAST_URLS and len(LAST_URLS) >= MAX_LAST_URLS:
-                LAST_URLS.pop(0)
-            if link not in LAST_URLS and len(LAST_URLS) < MAX_LAST_URLS:
-                LAST_URLS.append(link)
+    skipped = 0
+    shown = 0
+    seen = set()
+    for row in found:
+        if shown >= MAX_RESULTS:
+            break
+        title, href, body = row["title"], row["href"], row["body"]
+        if not title or not href:
+            continue
+        try:
+            # Ссылка из чужого поиска: только http/https и только публичный адрес.
+            safety.safe_url(href)
+        except safety.UrlError:
+            skipped += 1
+            continue
+        if href in seen:
+            continue
+        seen.add(href)
+        shown += 1
+        lines.append(f"{shown}. {title} — {href}")
+        if body:
+            lines.append(f"   {body}")
+        _remember_url(href)
+
+    if not shown:
+        message = "все ссылки отброшены проверкой безопасного адреса" if skipped \
+            else "поиск не дал результатов"
+        log_event(f"web: поиск ({source}) без пригодных результатов")
+        raise ValueError(message)
+    if skipped:
+        lines.append(f"Пропущено недопустимых ссылок: {skipped}")
+    lines.extend(notes)
+    lines.append(f"Источник: {source}")
+    log_event(f"web: поиск через {source}; отброшено ссылок: {skipped}")
     return "\n".join(lines)
 
 
@@ -393,7 +554,7 @@ def _dispatch(input_text: str) -> str:
     if action == "fetch":
         return fetch(_strip_quotes(tail))
     if action == "search":
-        return search_duckduckgo(_strip_quotes(tail))
+        return search(_strip_quotes(tail))
     raise ValueError(f"неизвестное действие {action!r}: доступны {', '.join(ACTIONS)}")
 
 

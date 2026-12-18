@@ -20,6 +20,8 @@ import tempfile
 import time
 from pathlib import Path
 
+_real_sleep = time.sleep
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -73,14 +75,60 @@ def _fake_dns(host, port, type=None):
     return [(2, 1, 6, "", (address, port or 80))]
 
 
-def _run_web_questions(model_name: str, max_steps: int, questions: list):
-    """Прогоняет интернет-вопросы без сети: сайт и DNS подменяются.
+def _web_search_stub(search: str, html: str, results: dict, web_module):
+    """Возвращает функцию-подмену ddgs для одного вопроса бенчмарка.
 
-    В вопросе: "url" + "page" — что вернёт сайт; или "search" + "html" —
-    страница поиска; "results" — {ссылка: страница}, если потом нужен fetch.
+    Если в вопросе задан "html" — это страница поиска, из которой берутся
+    ссылки (class="result__a" href="..." и описания), как раньше.
     """
-    from urllib.parse import quote_plus
+    import re
 
+    def rows():
+        if results:
+            return [{"title": link, "href": link, "body": ""} for link in results]
+        found = []
+        for attrs, inner in re.findall(r"<a\b([^>]*)>(.*?)</a>", html or "", re.S):
+            match = re.search(r'href="([^"]+)"', attrs)
+            if not match:
+                continue
+            href = match.group(1).replace("&amp;", "&")
+            if "uddg=" in href:
+                from urllib.parse import parse_qs, urlsplit
+                query = urlsplit(href if "://" in href else "https:" + href).query
+                uddg = parse_qs(query).get("uddg")
+                if uddg:
+                    href = uddg[0]
+            title = re.sub(r"<[^>]+>", "", inner).strip()
+            if href.startswith(("http://", "https://")) and title:
+                found.append({"title": title, "href": href, "body": ""})
+        return found
+
+    class Module:
+        DDGS = None
+
+    def fake_ddgs_module():
+        prepared = rows()
+
+        class DDGS:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def text(self, query, **kwargs):
+                return list(prepared)
+
+        module = Module()
+        module.DDGS = DDGS
+        return module
+
+    return fake_ddgs_module
+
+
+def _run_web_questions(model_name: str, max_steps: int, questions: list):
+    """Прогоняет интернет-вопросы без сети: ddgs, сайты и DNS подменяются.
+
+    В вопросе: "url" + "page" — что вернёт сайт; "search" + "html" — результаты
+    поиска (ссылки в html); "results" — {ссылка: страница} для fetch по номеру.
+    """
     from modules.web import module as web_module
 
     failures = []
@@ -88,13 +136,13 @@ def _run_web_questions(model_name: str, max_steps: int, questions: list):
     pages = {}
     saved_resolve = safety._getaddrinfo
     saved_last = list(web_module.LAST_URLS)
+    saved_ddgs = web_module._ddgs_module
+    saved_times = list(web_module.SEARCH_TIMES)
     try:
         for item in questions:
             pages.clear()
             if item.get("url"):
                 pages[item["url"]] = item.get("page", "")
-            if item.get("search"):
-                pages[web_module.SEARCH_URL + quote_plus(item["search"])] = item.get("html", "")
             for link, page in (item.get("results") or {}).items():
                 pages[link] = page
 
@@ -111,10 +159,17 @@ def _run_web_questions(model_name: str, max_steps: int, questions: list):
             saved_open = run_globals["_open"]
             run_globals["_open"] = fake_open
             run_globals["LAST_URLS"].clear()
+            run_globals["SEARCH_TIMES"].clear()
+            run_globals["time"].sleep = lambda seconds: None
+            if item.get("search"):
+                run_globals["_ddgs_module"] = _web_search_stub(
+                    item["search"], item.get("html", ""), item.get("results") or {}, web_module)
             try:
                 actual = agent.ask(item["question"])["final"].strip()
             finally:
                 run_globals["_open"] = saved_open
+                run_globals["time"].sleep = _real_sleep
+                run_globals["_ddgs_module"] = saved_ddgs
             if _is_correct(item, actual):
                 correct += 1
             else:
@@ -122,6 +177,7 @@ def _run_web_questions(model_name: str, max_steps: int, questions: list):
     finally:
         safety._getaddrinfo = saved_resolve
         web_module.LAST_URLS[:] = saved_last
+        web_module.SEARCH_TIMES[:] = saved_times
     return correct, failures
 
 

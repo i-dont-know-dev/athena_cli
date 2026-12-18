@@ -6,12 +6,12 @@
 
 import http.client
 import importlib.util
+import json
 import socket
 import ssl
 import sys
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import quote_plus
 
 import pytest
 
@@ -424,59 +424,316 @@ def test_fetch_strips_quotes(net):
     assert run('fetch "https://example.com/"')["result"] == "в кавычках"
 
 
-# ---------- web.search ----------
+# ---------- web.search: ddgs -> Wikipedia -> Brave ----------
 
-DDG_PAGE = (
-    '<div class="result"><a rel="nofollow" class="result__a" '
-    'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2F&amp;rut=abc">'
-    "Документация Python</a>"
-    '<a class="result__snippet" href="#">Официальная документация Python 3.</a></div>'
-    '<div class="result"><a class="result__a" href="https://example.com/second">'
-    "Второй результат</a></div>"
-)
+class FakeDDGS:
+    """Подмена библиотеки ddgs: записывает вызовы и отдаёт заготовленный ответ."""
+
+    def __init__(self):
+        self.init_args = []
+        self.calls = []
+        self.results = [
+            {"title": "Документация Python", "href": "https://docs.python.org/3/",
+             "body": "Официальная документация Python 3."},
+            {"title": "Второй результат", "href": "https://example.com/second", "body": ""},
+        ]
+        self.error = None
+
+    def module(self):
+        fake = self
+
+        class DDGS:
+            def __init__(self, *args, **kwargs):
+                fake.init_args.append({"args": args, "kwargs": kwargs})
+
+            def text(self, query, **kwargs):
+                fake.calls.append({"query": query, "kwargs": kwargs})
+                if fake.error is not None:
+                    raise fake.error
+                return list(fake.results)
+
+        class Module:
+            pass
+
+        module = Module()
+        module.DDGS = DDGS
+        return module
 
 
-def test_search_parses_duckduckgo_html(net):
-    net.pages[web_module.SEARCH_URL + "python+3.12"] = FakeResponse(DDG_PAGE)
+class RatelimitException(Exception):
+    """Имитация ddgs.exceptions.RatelimitException (имя важно для сообщения)."""
 
+
+class TimeoutException(Exception):
+    """Имитация ddgs.exceptions.TimeoutException."""
+
+
+@pytest.fixture
+def search_env(monkeypatch):
+    """Поиск без сети и без пауз: ddgs подменён, Wikipedia/Brave — через net."""
+    fake = FakeDDGS()
+    monkeypatch.setattr(web_module, "_ddgs_module", fake.module)
+    monkeypatch.setattr(web_module, "SEARCH_TIMES", [])
+    monkeypatch.setattr(web_module, "LAST_URLS", [])
+    monkeypatch.setattr(web_module.time, "sleep", lambda seconds: None)
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    return fake
+
+
+class FakeSearchNet:
+    """Сеть для запасных источников (Wikipedia, Brave): ответы по адресу и вызовы."""
+
+    def __init__(self):
+        self.pages = {}
+        self.calls = []
+
+    def download(self, url, max_bytes, timeout, max_redirects, headers=None):
+        """Подмена web_module._download: запросы в сеть не уходят."""
+        clean = {key: value for key, value in (headers or {}).items() if key != "User-Agent"}
+        self.calls.append({"url": url, "timeout": timeout, "max_bytes": max_bytes,
+                           "max_redirects": max_redirects, "headers": clean})
+        page = self.pages.get(url)
+        if page is None:
+            raise AssertionError(f"неожиданный запрос: {url}")
+        body = page.body if isinstance(page, FakeResponse) else str(page).encode("utf-8")
+        return body.decode("utf-8"), url
+
+
+@pytest.fixture
+def wiki_net(monkeypatch, search_env):
+    """Подменяет _download для Wikipedia и Brave (запросы в сеть не уходят)."""
+    fake = FakeSearchNet()
+    monkeypatch.setattr(web_module, "_download", fake.download)
+    return fake
+
+
+def test_search_uses_ddgs_with_required_parameters(search_env):
     response = run("search python 3.12")
 
     assert response["ok"] is True and response["untrusted"] is True
+    assert search_env.calls == [{"query": "python 3.12",
+                                "kwargs": {"max_results": 5, "backend": "auto"}}]
+    assert search_env.init_args == [{"args": (), "kwargs": {"timeout": 10, "verify": True}}]
     lines = response["result"].splitlines()
     assert lines[0] == "1. Документация Python — https://docs.python.org/3/"
     assert lines[1].strip() == "Официальная документация Python 3."
-    assert "2. Второй результат — https://example.com/second" in response["result"]
-    # Ссылка DuckDuckGo с uddg= развёрнута в настоящий адрес.
-    assert "duckduckgo.com/l/" not in response["result"]
-    assert net.calls[0]["url"].startswith("https://html.duckduckgo.com/html/?q=")
-    assert net.calls[0]["timeout"] == 10
+    assert lines[2] == "2. Второй результат — https://example.com/second"
+    assert lines[-1] == "Источник: ddgs"
+    assert web_module.LAST_URLS == ["https://docs.python.org/3/", "https://example.com/second"]
 
 
-def test_search_limited_to_five_results(net):
-    rows = "".join(
-        f'<a class="result__a" href="https://example.com/{i}">Результат {i}</a>' for i in range(8)
-    )
-    net.pages[web_module.SEARCH_URL + quote_plus("много")] = FakeResponse(rows)
+def test_search_body_is_trimmed_to_300_chars(search_env):
+    search_env.results = [{"title": "Длинный", "href": "https://example.com/long",
+                           "body": "я" * 500}]
+    result = run("search длинный")["result"]
+    body_line = result.splitlines()[1].strip()
+    assert len(body_line) == web_module.BODY_LIMIT == 300
+    assert body_line == "я" * 300
 
+
+def test_search_limited_to_five_results(search_env):
+    search_env.results = [
+        {"title": f"Результат {i}", "href": f"https://example.com/{i}", "body": ""}
+        for i in range(8)
+    ]
     result = run("search много")["result"]
-
-    assert "Результат 0" in result and "Результат 4" in result
-    assert "Результат 5" not in result
+    assert "Результат 4" in result and "Результат 5" not in result
     assert web_module.MAX_RESULTS == 5
+    assert search_env.calls[0]["kwargs"]["max_results"] == 5
 
 
-def test_search_empty_and_no_results(net):
+def test_search_empty_query_and_empty_results(search_env, wiki_net):
     assert run("search")["ok"] is False
-    net.pages[web_module.SEARCH_URL + quote_plus("пусто")] = FakeResponse(
-        "<html><body>ничего</body></html>"
+
+    # ddgs вернул пусто, Wikipedia пусто, Brave пропущен (нет ключа).
+    search_env.results = []
+    wiki_net.pages[web_module._wikipedia_url("пусто")] = FakeResponse(
+        json.dumps(["пусто", [], [], []])
     )
     response = run("search пусто")
-    assert response["ok"] is False and "не дал результатов" in response["error"]
+
+    assert response["ok"] is False
+    assert "не дал результатов" in response["error"]
+    assert "ddgs: пустой ответ" in response["error"]
+    assert "wikipedia: пустой ответ" in response["error"]
+    assert "brave: BRAVE_API_KEY не задан" in response["error"]
 
 
-def test_fetch_by_number_after_search(net):
-    """search запоминает ссылки: «fetch 1» открывает первый результат."""
-    net.pages[web_module.SEARCH_URL + quote_plus("python")] = FakeResponse(DDG_PAGE)
+def test_search_ratelimit_falls_back_to_wikipedia(search_env, wiki_net):
+    search_env.error = RatelimitException("202 Ratelimit")
+    wiki_net.pages[web_module._wikipedia_url("python")] = FakeResponse(json.dumps(
+        ["python", ["Python (язык программирования)"],
+         ["Язык программирования высокого уровня."],
+         ["https://ru.wikipedia.org/wiki/Python"]]
+    ))
+
+    response = run("search python")
+
+    assert response["ok"] is True and response["untrusted"] is True
+    lines = response["result"].splitlines()
+    assert lines[0] == "1. Python (язык программирования) — https://ru.wikipedia.org/wiki/Python"
+    assert lines[1].strip() == "Язык программирования высокого уровня."
+    assert "ddgs: превышен лимит запросов (ratelimit)" in lines
+    assert "Источник: wikipedia" in lines
+    assert web_module.LAST_URLS == ["https://ru.wikipedia.org/wiki/Python"]
+
+
+def test_search_ddgs_timeout_falls_back(search_env, wiki_net):
+    search_env.error = TimeoutException("timed out")
+    wiki_net.pages[web_module._wikipedia_url("python")] = FakeResponse(json.dumps(
+        ["python", ["Python"], ["Язык."], ["https://ru.wikipedia.org/wiki/Python"]]
+    ))
+    result = run("search python")["result"]
+    assert "ddgs: таймаут" in result
+    assert "Источник: wikipedia" in result
+
+
+def test_search_ddgs_not_installed(search_env, wiki_net, monkeypatch):
+    """Библиотеки ddgs нет (ImportError) — идём к Wikipedia, причина в ответе."""
+    def missing():
+        raise ImportError("No module named 'ddgs'")
+
+    monkeypatch.setattr(web_module, "_ddgs_module", missing)
+    wiki_net.pages[web_module._wikipedia_url("python")] = FakeResponse(json.dumps(
+        ["python", ["Python"], ["Язык."], ["https://ru.wikipedia.org/wiki/Python"]]
+    ))
+
+    response = run("search python")
+
+    assert response["ok"] is True
+    assert "ddgs: библиотека ddgs не установлена" in response["result"]
+    assert "Источник: wikipedia" in response["result"]
+
+
+def test_search_cyrillic_uses_russian_wikipedia(search_env, wiki_net):
+    """Кириллица -> ru.wikipedia.org, латиница -> en.wikipedia.org."""
+    assert web_module._wikipedia_lang("котики") == "ru"
+    assert web_module._wikipedia_lang("python") == "en"
+    assert web_module._wikipedia_lang("123") == "ru"
+
+    search_env.error = RatelimitException("лимит")
+    url = web_module._wikipedia_url("котики")
+    assert url.startswith("https://ru.wikipedia.org/w/api.php?") and "action=opensearch" in url
+    wiki_net.pages[url] = FakeResponse(json.dumps(
+        ["котики", ["Кошка"], ["Домашнее животное."], ["https://ru.wikipedia.org/wiki/Кошка"]]
+    ))
+
+    response = run("search котики")
+
+    assert response["ok"] is True
+    assert "1. Кошка — https://ru.wikipedia.org/wiki/Кошка" in response["result"]
+    # Запрос в Wikipedia ушёл на ru-домен и без лишних заголовков.
+    assert wiki_net.calls[0]["url"].startswith("https://ru.wikipedia.org/")
+
+
+def test_search_skips_localhost_and_private_links(search_env):
+    """Ссылка на localhost/приватную сеть/не http выкидывается до показа."""
+    search_env.results = [
+        {"title": "Локальный админ", "href": "http://localhost/admin", "body": "плохо"},
+        {"title": "Роутер", "href": "http://192.168.0.1/", "body": ""},
+        {"title": "Файл", "href": "file:///etc/passwd", "body": ""},
+        {"title": "Хитрый IP", "href": "http://2130706433/", "body": ""},
+        {"title": "Хороший сайт", "href": "https://example.com/good", "body": "описание"},
+    ]
+
+    response = run("search тест")
+
+    assert response["ok"] is True
+    result = response["result"]
+    assert "1. Хороший сайт — https://example.com/good" in result
+    for bad in ("localhost", "192.168.0.1", "file://", "2130706433"):
+        assert bad not in result
+    assert "Пропущено недопустимых ссылок: 4" in result
+    assert web_module.LAST_URLS == ["https://example.com/good"]
+
+
+def test_search_all_links_rejected_is_an_error(search_env):
+    search_env.results = [{"title": "Плохой", "href": "http://127.0.0.1/", "body": ""}]
+    response = run("search тест")
+    assert response["ok"] is False
+    assert "отброшены" in response["error"]
+
+
+def test_search_uses_brave_when_key_is_set(search_env, wiki_net, monkeypatch):
+    search_env.error = TimeoutException("таймаут")
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-secret-key-123")
+    wiki_net.pages[web_module._wikipedia_url("python")] = FakeResponse("не json")
+    brave_url = web_module._brave_url("python")
+    wiki_net.pages[brave_url] = FakeResponse(json.dumps({"web": {"results": [
+        {"title": "Brave результат", "url": "https://example.com/brave",
+         "description": "Найдено Brave."}
+    ]}}))
+
+    response = run("search python")
+
+    assert response["ok"] is True
+    result = response["result"]
+    assert "1. Brave результат — https://example.com/brave" in result
+    assert "Найдено Brave." in result
+    assert "ddgs: таймаут" in result
+    assert "wikipedia:" in result
+    assert "Источник: brave" in result
+    # Ключ ушёл только на api.search.brave.com, в ответе его нет.
+    brave_calls = [c for c in wiki_net.calls if "api.search.brave.com" in c["url"]]
+    assert len(brave_calls) == 1
+    headers = {k.lower(): v for k, v in brave_calls[0]["headers"].items()}
+    assert headers.get("x-subscription-token") == "brave-secret-key-123"
+
+
+def test_search_brave_key_never_appears_in_result_or_log(search_env, wiki_net, monkeypatch):
+    """Ключ Brave не попадает ни в ответ, ни в data/logs/athena.log."""
+    from core import log as athena_log
+
+    secret = "brave-secret-key-XYZ"
+    monkeypatch.setenv("BRAVE_API_KEY", secret)
+    search_env.error = RatelimitException("лимит")
+    wiki_net.pages[web_module._wikipedia_url("python")] = FakeResponse("[]")
+    # Ошибка Brave «эхом» возвращает ключ — он всё равно должен быть вырезан.
+    monkeypatch.setattr(web_module, "_download", lambda *args, **kwargs: (
+        (_ for _ in ()).throw(ValueError(f"HTTP 401 for token {secret}"))))
+
+    response = run("search python")
+
+    assert response["ok"] is False
+    assert secret not in response["error"]
+    log_text = athena_log.LOG_FILE.read_text(encoding="utf-8") if athena_log.LOG_FILE.exists() else ""
+    assert secret not in log_text
+    assert "brave:" in response["error"]
+
+
+def test_search_respects_pause_and_minute_limit(monkeypatch, search_env):
+    """Пауза не меньше 2 с между поисками и лимит 10 поисков в минуту."""
+    sleeps = []
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(web_module.time, "sleep", lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(web_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(web_module, "SEARCH_TIMES", [])
+
+    web_module.search("раз")
+    clock["now"] += 0.5  # прошло меньше 2 секунд
+    web_module.search("два")
+    assert sleeps == [1.5]  # дождались паузы ровно 2 секунды
+    assert web_module.SEARCH_PAUSE == 2.0
+
+    # 10 поисков в минуту: после десятого следующий сразу — отказ.
+    sleeps.clear()
+    clock["now"] = 2000.0
+    web_module.SEARCH_TIMES.clear()
+    for i in range(10):
+        clock["now"] = 2000.0 + i * 2.0
+        web_module.search(f"запрос {i}")
+    clock["now"] = 2000.0 + 10 * 2.0
+    response = run("search ещё раз")
+    assert response["ok"] is False
+    assert "10 в минуту" in response["error"]
+    # Спустя минуту поиск снова разрешён.
+    clock["now"] += 61.0
+    assert run("search снова")["ok"] is True
+
+
+def test_fetch_by_number_after_search(search_env, net):
+    """search запоминает ссылки: «fetch 1» открывает первый результат (через наш fetch)."""
+    search_env.results = [{"title": "Док", "href": "https://docs.python.org/3/", "body": ""}]
     net.pages["https://docs.python.org/3/"] = FakeResponse("<p>Python 3 docs</p>")
 
     search = run("search python")
@@ -485,6 +742,15 @@ def test_fetch_by_number_after_search(net):
     assert search["ok"] is True and page["ok"] is True
     assert page["result"] == "Python 3 docs"
     assert run("fetch 99")["ok"] is False
+
+
+def test_ddgs_extract_is_never_used_for_reading_pages():
+    """Страницы читаем только своим fetch: в модуле нет вызовов extract() из ddgs."""
+    source = Path(web_module.__file__).read_text(encoding="utf-8")
+    assert ".extract(" not in source
+    assert "ddgs.extract" not in source
+    assert "verify=False" not in source and "verify = False" not in source
+    assert "verify=True" in source
 
 
 # ---------- прочее по протоколу ----------
