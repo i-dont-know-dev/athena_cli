@@ -1,1 +1,5 @@
-/
+# Athena — локальный ИИ-агент «мозг + модули» (Python 3.11+, Windows)
+Мозг понимает запрос и вызывает модуль: `math` (sympy), `files` (песочница `workspace/`), `web` (интернет только на чтение: `fetch` и `search`). Активная модель — в `data/config.json` или командой `/model <имя>`.
+Запуск: `python run.py` (проверит обновления и запустит Athena), `python run.py --auto` (без вопросов), `python run.py -q "реши x+3=11"`, `python run.py -q "открой сайт https://example.com"`; без автообновления — `python athena.py`.
+Команды CLI: `/models`, `/model <имя>`, `/exit`. Примеры: «найди в интернете python 3.12», «покажи файлы». Бенчмарк: `python bench/run_bench.py`. Тесты: `python -m pytest`; установка: `pip install -r requirements.txt`.
+Безопасность: все пути идут через `core.safety.safe_path()` (выход из `workspace/` блокируется), перезапись и удаление — после `confirm()` (y/n); интернет — только http и https на публичные адреса через `core.safety.safe_url()` (localhost, домашние сети и хитрые записи IP запрещены, ответ до 1 МБ, таймаут 10 с, до 3 редиректов), данные страниц помечены `untrusted` и не исполняются как команды; автообновление — `core/updater.py`, версия в `data/version.json`, лог в `data/logs/athena.log`.

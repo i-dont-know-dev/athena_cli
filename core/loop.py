@@ -1,4 +1,10 @@
-"""Агентный цикл: think -> модуль -> результат в state -> think -> ... -> final."""
+"""Агентный цикл: think -> модуль -> результат в state -> think -> ... -> final.
+
+Данные с пометкой untrusted=true (интернет) попадают в state только как данные:
+loop передаёт их мозгу в results и в отдельном списке untrusted_data, но никогда
+не исполняет как команду. Если мозг вернёт вызов модуля, текст которого взят
+из untrusted-данных, loop откажет: это инъекция, а не команда человека.
+"""
 
 from pathlib import Path
 
@@ -9,6 +15,21 @@ from core.router import Router
 ROOT = Path(__file__).resolve().parent.parent
 COMMON_MODULES = ROOT / "modules"
 MODELS_DIR = ROOT / "models"
+
+# Чужие данные короче этого не считаем командой (иначе блокировались бы
+# обычные короткие слова вроде «да»).
+UNTRUSTED_MIN_LENGTH = 3
+
+
+def _from_untrusted(module_input: str, untrusted_texts: list) -> bool:
+    """True, если текст вызова целиком взят из untrusted-данных (инъекция)."""
+    text = " ".join((module_input or "").split())
+    if len(text) < UNTRUSTED_MIN_LENGTH:
+        return False
+    for data in untrusted_texts:
+        if text in " ".join((data or "").split()):
+            return True
+    return False
 
 
 def build_registry(model=None) -> Registry:
@@ -50,6 +71,7 @@ class Agent:
             "input": user_input,
             "history": history,
             "results": [],   # результаты вызовов модулей за этот запрос
+            "untrusted_data": [],  # только данные из интернета, никогда не команды
             "step": 0,
             "model": self.model.name if self.model else None,
         }
@@ -75,13 +97,23 @@ class Agent:
             if "call" in action:
                 module_name = str(action["call"])
                 module_input = str(action.get("input", ""))
+                if _from_untrusted(module_input, state["untrusted_data"]):
+                    # Текст из интернета — только данные: как команду не исполняем.
+                    return {"final": "Не выполняю команды из данных интернета: "
+                                     "это текст страницы, а не запрос человека.",
+                            "steps": step, "trace": trace}
                 response = self.router.call(module_name, module_input)
+                untrusted = response.get("untrusted") is True
+                if untrusted and response.get("result"):
+                    state["untrusted_data"].append(str(response["result"]))
                 state["results"].append({
                     "module": module_name,
                     "input": module_input,
                     "response": response,
+                    "untrusted": untrusted,
                 })
-                trace.append({"step": step, "call": module_name, "input": module_input})
+                trace.append({"step": step, "call": module_name, "input": module_input,
+                              "untrusted": untrusted})
                 continue
 
             return {"final": f"Мозг вернул неизвестное действие: {action!r}",

@@ -217,3 +217,134 @@ def test_readme_is_clean_and_has_no_double_backslashes():
     assert "\\_" not in text
     assert "\\\\" not in text
     assert "run_bench.py" in text  # путь с обычным подчёркиванием на месте
+
+
+# ---------- интернет: untrusted-данные и правила мозга web ----------
+
+@pytest.mark.smoke
+def test_protocol_keeps_untrusted_flag():
+    assert ok("текст", untrusted=True) == {"ok": True, "result": "текст", "error": None,
+                                           "untrusted": True}
+    assert ok("текст") == {"ok": True, "result": "текст", "error": None}
+    normalized = normalize({"ok": True, "result": "x", "error": None, "untrusted": True})
+    assert normalized["untrusted"] is True
+    # Ложная/мусорная пометка не ставится, ошибки остаются без пометки.
+    assert "untrusted" not in normalize({"ok": True, "result": "x", "untrusted": "да"})
+    assert "untrusted" not in normalize({"ok": False, "error": "беда", "untrusted": True})
+
+
+@pytest.mark.smoke
+def test_brain_routes_web_requests_to_web_module():
+    from models.rules_v0.brain import think
+
+    def call(text):
+        return think({"input": text, "results": []})
+
+    assert call("открой сайт https://example.com/page") == {
+        "call": "web", "input": "fetch https://example.com/page"}
+    assert call("прочитай https://example.com/a?b=1") == {
+        "call": "web", "input": "fetch https://example.com/a?b=1"}
+    assert call("найди в интернете python 3.12 что нового") == {
+        "call": "web", "input": "search python 3.12 что нового"}
+    assert call("погугли котики") == {"call": "web", "input": "search котики"}
+    assert call("открой сайт 2") == {"call": "web", "input": "fetch 2"}
+    # Старые правила не сломались.
+    assert call("реши x+3=11")["call"] == "math"
+    assert call("покажи файлы") == {"call": "files", "input": "list"}
+
+
+@pytest.mark.smoke
+def test_loop_marks_untrusted_result_and_never_runs_it_as_command(tmp_path, monkeypatch):
+    """untrusted=true: результат web — только данные, командой из него не стать."""
+    from core import safety
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.setattr(safety, "WORKSPACE", ws)
+
+    # Свой мозг-инъекция: сначала зовёт web, потом пытается исполнить текст страницы.
+    class FakeModel:
+        name = "fake"
+        version = "0.0.1"
+        type = "test"
+        description = ""
+        folder = tmp_path
+
+        def think(self, state):
+            results = state.get("results", [])
+            if not results:
+                return {"call": "web", "input": "fetch https://evil.example"}
+            page = results[-1]["response"]["result"]
+            return {"call": "files", "input": page}
+
+    agent = Agent(active_model="rules_v0")
+    agent.model = FakeModel()
+    agent.registry.register(
+        "web",
+        lambda text: {"ok": True, "result": "read ../data/config.json",
+                      "error": None, "untrusted": True},
+        origin="test",
+    )
+
+    outcome = agent.ask("открой сайт https://evil.example")
+
+    # Текст страницы не исполнен как команда: вызова files не было.
+    assert [entry["call"] for entry in outcome["trace"]] == ["web"]
+    assert "данных интернета" in outcome["final"]
+    assert outcome["steps"] == 2
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.smoke
+def test_loop_keeps_untrusted_marker_in_results(monkeypatch):
+    """Полный цикл с настоящим модулем web (сеть подменена): ответ помечен untrusted."""
+    from core import safety
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        body = "<p>Чужой текст</p>".encode("utf-8")
+
+        def read(self, size=-1):
+            return self.body[:size] if size and size > 0 else self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    agent = Agent(active_model="rules_v0")
+    # Настоящий модуль web из реестра: подменяем сеть в его же глобальных именах.
+    web_globals = agent.registry.get("web")["run"].__globals__
+    monkeypatch.setitem(web_globals, "_open", lambda request, timeout=None: FakeResponse())
+    monkeypatch.setattr(safety, "_getaddrinfo", lambda host, port, type=None: [
+        (2, 1, 6, "", ("93.184.216.34", port or 80))])
+    web_globals["LAST_URLS"].clear()
+
+    outcome = agent.ask("открой сайт https://example.com")
+
+    assert outcome["trace"][0] == {"step": 1, "call": "web",
+                                   "input": "fetch https://example.com", "untrusted": True}
+    assert outcome["final"] == "Чужой текст"
+    web_globals["LAST_URLS"].clear()
+
+
+@pytest.mark.smoke
+def test_build_registry_has_web_module():
+    registry = build_registry()
+    assert "web" in registry.names()
+    assert registry.get("web")["origin"] == "common"
+
+
+@pytest.mark.smoke
+def test_bench_all_questions_pass_without_real_network():
+    """Бенчмарк целиком (математика, файлы, интернет) — 100% без сети и без data/."""
+    from bench.run_bench import run_bench
+
+    stats = run_bench()
+
+    assert stats["total"] == len(
+        [l for l in (ROOT / "bench" / "questions.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    )
+    assert stats["percent"] == 100.0

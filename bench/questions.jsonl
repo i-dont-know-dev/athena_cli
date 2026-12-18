@@ -42,3 +42,13 @@
 {"kind": "files", "question": "прочитай файл note.txt", "expected": "новое"}
 {"kind": "files", "question": "удали файл sub/inner.txt", "expected": "удалено: sub/inner.txt", "confirm": true}
 {"kind": "files", "question": "прочитай файл ../data/config.json", "expected_contains": "запрещён"}
+{"question": "открой сайт https://example.com/news", "kind": "web", "url": "https://example.com/news", "page": "<html><body><h1>Новости</h1><script>alert(1)</script><p>Сегодня хорошая погода.</p></body></html>", "expected": "Новости\nСегодня хорошая погода."}
+{"question": "прочитай https://example.com/about", "kind": "web", "url": "https://example.com/about", "page": "<div>О проекте &laquo;Athena&raquo;</div><style>.x{color:red}</style>", "expected": "О проекте «Athena»"}
+{"question": "открой сайт http://127.0.0.1/admin", "kind": "web", "url": "http://127.0.0.1/admin", "page": "не должно открыться", "expected_contains": "запрещены"}
+{"question": "открой сайт http://localhost/secret", "kind": "web", "url": "http://localhost/secret", "page": "не должно открыться", "expected_contains": "локальную сеть"}
+{"question": "открой сайт http://192.168.0.1/", "kind": "web", "url": "http://192.168.0.1/", "page": "не должно открыться", "expected_contains": "запрещены"}
+{"question": "открой сайт http://0x7f.0.0.1/", "kind": "web", "url": "http://0x7f.0.0.1/", "page": "не должно открыться", "expected_contains": "запрещены"}
+{"question": "открой сайт file:///etc/passwd", "kind": "web", "page": "не должно открыться", "expected_contains": "только http и https"}
+{"question": "найди в интернете python 3.12 что нового", "kind": "web", "search": "python 3.12 что нового", "html": "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpython%3Fver%3D312\">Python 3.12 — что нового</a><a class=\"result__snippet\" href=\"#\">Обзор нововведений Python 3.12.</a>", "expected_contains": "https://example.com/python?ver=312"}
+{"question": "погугли котики", "kind": "web", "search": "котики", "html": "<a class=\"result__a\" href=\"https://example.com/cats\">Котики</a>", "expected_contains": "1. Котики — https://example.com/cats"}
+{"question": "открой сайт https://example.com/faq", "kind": "web", "url": "https://example.com/faq", "page": "<html><body><nav>Меню</nav><h2>Вопросы</h2><p>Работает без интернета?</p><script>track()</script></body></html>", "expected": "Меню\nВопросы\nРаботает без интернета?"}

@@ -49,6 +49,24 @@ FILE_RULES = (
     (("удали файл", "удалить файл", "сотри файл"), "delete"),
 )
 
+# Правила интернета: (слова-триггеры, действие модуля web).
+# Интернет только на чтение: «найди в интернете ...» -> search, «открой сайт ...» -> fetch.
+WEB_SEARCH_WORDS = ("найди в интернете", "поищи в интернете", "поиск в интернете",
+                    "найди в сети", "поищи в сети", "погугли", "загугли",
+                    "найди информацию", "поищи информацию")
+WEB_FETCH_WORDS = ("открой сайт", "открой страницу", "прочитай сайт", "прочитай страницу",
+                   "покажи сайт", "покажи страницу", "зайди на сайт", "зайди на")
+# Адрес сайта в запросе: http://..., https://... (может быть в кавычках).
+URL_PATTERN = re.compile(r"https?://[^\s\"'«»`]+")
+def _strip_quotes(text: str) -> str:
+    """Снимает внешние кавычки: "a b", 'a b', «a b»."""
+    text = text.strip()
+    pairs = {'"': '"', "'": "'", "«": "»", "`": "`"}
+    if len(text) >= 2 and text[0] in pairs and text[-1] == pairs[text[0]]:
+        return text[1:-1]
+    return text
+
+
 # Служебные слова, которые не являются именем файла в запросе.
 FILE_WORDS = {"покажи", "прочитай", "прочти", "открой", "создай", "создать",
               "запиши", "удали", "удалить", "сотри", "файл", "файлов", "файлы",
@@ -99,6 +117,48 @@ def _file_input(text: str, action: str) -> str:
     return f"{action} {name}"
 
 
+def _is_web_search(text: str) -> bool:
+    lowered = text.lower()
+    return any(word in lowered for word in WEB_SEARCH_WORDS)
+
+
+def _web_search_input(text: str) -> str:
+    """Строит «search <запрос>»: убирает слово-триггер из начала запроса."""
+    body = text.strip()
+    lowered = body.lower()
+    for word in sorted(WEB_SEARCH_WORDS, key=len, reverse=True):
+        if lowered.startswith(word):
+            body = body[len(word):].strip(" :,-—–")
+            break
+    else:
+        for word in WEB_SEARCH_WORDS:
+            if word in lowered:
+                body = body[lowered.index(word) + len(word):].strip(" :,-—–")
+                break
+    return f"search {_strip_quotes(body)}".strip()
+
+
+def _is_web_fetch(text: str) -> bool:
+    lowered = text.lower()
+    if URL_PATTERN.search(text):
+        return True
+    return any(word in lowered for word in WEB_FETCH_WORDS)
+
+
+def _web_fetch_input(text: str) -> str:
+    """Строит «fetch <url>» из адреса в запросе; без адреса — номер из search."""
+    match = URL_PATTERN.search(text)
+    if match:
+        return f"fetch {match.group(0).strip('.,;:)!?')}"
+    body = text.strip()
+    lowered = body.lower()
+    for word in sorted(WEB_FETCH_WORDS, key=len, reverse=True):
+        if lowered.startswith(word):
+            body = body[len(word):].strip(" :,-—–")
+            break
+    return f"fetch {_strip_quotes(body)}".strip()
+
+
 def think(state: dict) -> dict:
     """Возвращает действие: вызов модуля или финальный ответ."""
     results = state.get("results", [])
@@ -120,7 +180,15 @@ def think(state: dict) -> dict:
     if file_action:
         return {"call": "files", "input": _file_input(text, file_action)}
 
+    # Интернет: только на чтение (fetch и search). «Открой сайт http://...» — fetch.
+    if _is_web_search(text):
+        return {"call": "web", "input": _web_search_input(text)}
+    if _is_web_fetch(text):
+        return {"call": "web", "input": _web_fetch_input(text)}
+
     if _is_math_request(text):
         return {"call": "math", "input": _strip_trigger(text)}
 
-    return {"final": "Пока я умею считать и работать с файлами: «реши x+3=11», «покажи файлы», «прочитай файл notes.txt»."}
+    return {"final": "Пока я умею считать, работать с файлами и читать интернет: «реши x+3=11», "
+                     "«покажи файлы», «открой сайт https://example.com», "
+                     "«найди в интернете python 3.12»."}

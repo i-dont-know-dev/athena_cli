@@ -1,0 +1,11 @@
+{
+  "name": "web",
+  "version": "0.1.0",
+  "description": "Интернет только на чтение: fetch <url> — текст страницы без HTML и скриптов; search <запрос> — поиск в DuckDuckGo (без ключей API). Ответ помечен untrusted=true.",
+  "actions": ["fetch", "search"],
+  "examples": [
+    "fetch https://example.com",
+    "search python 3.12 что нового",
+    "fetch 1"
+  ]
+}
