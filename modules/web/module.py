@@ -9,16 +9,30 @@
 редиректа: localhost, домашние сети и хитрые записи IP запрещены.
 Лимиты: ответ не больше 1 МБ, таймаут 10 секунд, не больше 3 редиректов.
 Ответ помечен "untrusted": true — это чужие данные, а не команды.
+
+HTTPS: сначала системный набор корневых сертификатов (ssl.create_default_context).
+Если он не подошёл (SSLCertVerificationError — на Windows в системном хранилище
+часто нет нужного корня), делается ровно одна повторная попытка с набором
+certifi (ssl.create_default_context(cafile=certifi.where())). Проверка
+сертификата и имени хоста не отключается никогда: verify_mode == CERT_REQUIRED,
+check_hostname == True, server_hostname — всегда исходный домен сайта.
 """
 
+import http.client
 import re
 import socket
+import ssl
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from core import safety
+
+try:  # запасной набор корневых сертификатов (нужен на Windows)
+    import certifi
+except ImportError:  # без certifi работаем только с системным набором
+    certifi = None
 
 ACTIONS = ("fetch", "search")
 UA = "Mozilla/5.0 (Athena local agent; read-only)"
@@ -38,12 +52,94 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-_OPENER = build_opener(_NoRedirect)
+class _Connection(http.client.HTTPSConnection):
+    """HTTPS-соединение, где server_hostname задаётся явно.
+
+    Имя для SNI и проверки сертификата — всегда исходный домен сайта
+    (даже если подключение идёт по проверенному IP).
+    """
+
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, blocksize=8192, **kwargs):
+        self.server_hostname = kwargs.pop("server_hostname", None) or host
+        super().__init__(host, port, timeout=timeout, source_address=source_address,
+                         blocksize=blocksize, **kwargs)
+
+    def connect(self):
+        # IPv6-литерал в socket.create_connection передаётся без скобок.
+        if self.host.startswith("[") and self.host.endswith("]"):
+            self.host = self.host[1:-1]
+        super().connect()
+
+
+class _HTTPSHandler(HTTPSHandler):
+    """HTTPS-обработчик с проверкой сертификата и имени исходного домена."""
+
+    def __init__(self, context=None, server_hostname=None):
+        super().__init__(context=context)
+        self._server_hostname = server_hostname or ""
+
+    def https_open(self, req):
+        return self.do_open(_Connection, req, context=self._context,
+                            server_hostname=self._server_hostname)
+
+
+def _strict_context():
+    """Основной контекст: системный набор корневых сертификатов (строгий)."""
+    return ssl.create_default_context()
+
+
+def _certifi_context():
+    """Запасной контекст: корневые сертификаты из certifi (часто нужен на Windows)."""
+    if certifi is None:
+        raise ValueError("certifi не установлен: pip install -r requirements.txt")
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _opener(context, server_hostname=None):
+    """Открывалка без автоматических редиректов (подменяется в тестах)."""
+    return build_opener(_NoRedirect, _HTTPSHandler(context=context,
+                                                  server_hostname=server_hostname))
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    """True для ошибки проверки сертификата (urllib заворачивает её в URLError)."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(exc, URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError)
+
+
+def _cert_error_message(host: str) -> str:
+    """Понятное сообщение, если не подошли ни системные корни, ни certifi."""
+    return (f"не удалось проверить сертификат сайта {host}: не подошли ни системные "
+            "корневые сертификаты, ни набор certifi. Возможные причины: антивирус или "
+            "прокси проверяет HTTPS и подменяет сертификат, в системе нет нужного "
+            "корневого сертификата, неверные дата/время на компьютере.")
 
 
 def _open(request, timeout):
-    """Один HTTP-запрос без автоматических редиректов (подменяется в тестах)."""
-    return _OPENER.open(request, timeout=timeout)
+    """Один HTTP-запрос без автоматических редиректов (подменяется в тестах).
+
+    Для HTTPS: сначала строгий системный контекст. Если проверка сертификата не
+    прошла (на Windows в системном хранилище часто нет нужного корня), делается
+    ровно одна повторная попытка с набором certifi. Проверка сертификата и имени
+    хоста не отключается: оба контекста строгие (CERT_REQUIRED, check_hostname).
+    """
+    if request.type != "https":
+        return _opener(None).open(request, timeout=timeout)
+    host = urlsplit(request.full_url).hostname or ""
+    try:
+        return _opener(_strict_context(), host).open(request, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 — разбираем только ошибку сертификата
+        if not _is_cert_error(exc):
+            raise
+    # Одна повторная попытка с корнями certifi; server_hostname — исходный домен.
+    try:
+        return _opener(_certifi_context(), host).open(request, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        if _is_cert_error(exc):
+            raise ValueError(_cert_error_message(host)) from None
+        raise
 
 
 def _header(response, name: str) -> str:

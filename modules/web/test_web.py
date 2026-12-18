@@ -4,10 +4,13 @@
 подменяются фейками. Работают одинаково на Windows и Linux, в data/ не пишут.
 """
 
+import http.client
 import importlib.util
 import socket
+import ssl
 import sys
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import quote_plus
 
 import pytest
@@ -498,3 +501,194 @@ def test_manifest_describes_actions():
     manifest = json.loads((Path(__file__).with_name("manifest.json")).read_text(encoding="utf-8"))
     assert manifest["name"] == "web"
     assert set(manifest["actions"]) == {"fetch", "search"}
+
+
+# ---------- HTTPS: системные корни, запасной certifi, строгая проверка ----------
+
+def _cert_error():
+    """Такая же ошибка, какую Windows отдаёт при отсутствии корневого сертификата."""
+    return ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+
+
+@pytest.fixture
+def tls(monkeypatch):
+    """Подменяет контексты SSL и открывалку: запросы в сеть не уходят."""
+    calls = []
+
+    class FakeTLS:
+        def __init__(self):
+            self.calls = calls
+            self.error = _cert_error()  # чем «падает» каждая попытка
+            self.error_first_n = 1      # сколько первых попыток падают
+
+        def opener(self, context, server_hostname=None):
+            index = len(calls)
+            outer = self
+
+            class FakeOpener:
+                def open(self, request, timeout=None):
+                    calls.append({"context": context, "server_hostname": server_hostname,
+                                  "url": request.full_url, "timeout": timeout})
+                    if index < outer.error_first_n:
+                        raise URLError(outer.error)
+                    return FakeResponse("<p>Готово</p>")
+
+            return FakeOpener()
+
+    fake = FakeTLS()
+    monkeypatch.setattr(web_module, "_opener", fake.opener)
+    monkeypatch.setattr(web_module, "LAST_URLS", [])
+    monkeypatch.setattr(safety, "_getaddrinfo", lambda host, port, type=None: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port or 80))])
+    return fake
+
+
+def test_https_uses_strict_system_context_first(tls):
+    tls.error_first_n = 0  # системный контекст подошёл
+
+    response = run("fetch https://example.com/")
+
+    assert response["ok"] is True
+    assert len(tls.calls) == 1
+    context = tls.calls[0]["context"]
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    # Для проверки сертификата и SNI передаётся исходный домен, а не IP.
+    assert tls.calls[0]["server_hostname"] == "example.com"
+
+
+def test_https_retries_with_certifi_once_after_cert_error(tls):
+    """Системный контекст упал с SSLCertVerificationError -> ровно один повтор с certifi."""
+    tls.error_first_n = 1
+
+    response = run("fetch https://example.com/page")
+
+    assert response["ok"] is True and response["result"] == "Готово"
+    assert len(tls.calls) == 2
+    first, second = tls.calls
+    assert first["context"].verify_mode == ssl.CERT_REQUIRED
+    assert second["context"].verify_mode == ssl.CERT_REQUIRED
+    assert second["context"].check_hostname is True
+    # Запасной контекст загружен из certifi.
+    assert second["context"] is not first["context"]
+    assert second["server_hostname"] == first["server_hostname"] == "example.com"
+
+
+def test_fallback_context_is_called_once_and_loaded_from_certifi(tls, monkeypatch):
+    """_certifi_context вызывается ровно один раз и строит контекст с cafile=certifi."""
+    tls.error_first_n = 1
+    calls = []
+    original = web_module._certifi_context
+
+    def spy():
+        calls.append(1)
+        return original()
+
+    monkeypatch.setattr(web_module, "_certifi_context", spy)
+
+    assert run("fetch https://example.com/")["ok"] is True
+    assert len(calls) == 1
+
+    # Проверяем сам запасной контекст: cafile берётся из certifi.where().
+    seen = {}
+    real_create = ssl.create_default_context
+
+    def spy_create(*args, **kwargs):
+        seen.update(kwargs)
+        return real_create(*args, **kwargs)
+
+    monkeypatch.setattr(web_module.ssl, "create_default_context", spy_create)
+    context = original()
+    assert seen["cafile"] == web_module.certifi.where()
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+
+
+def test_no_second_retry_when_both_contexts_fail(tls):
+    """Оба контекста упали: двух попыток достаточно, третьей нет."""
+    tls.error_first_n = 99
+
+    response = run("fetch https://example.com/private")
+
+    assert response["ok"] is False
+    assert len(tls.calls) == 2  # системный + один запасной
+    assert "example.com" in response["error"]
+    assert "HTTPS" in response["error"]
+    assert "антивирус" in response["error"]
+    assert "корневого сертификата" in response["error"]
+
+
+def test_other_network_errors_do_not_trigger_certifi_retry(tls):
+    """Не сертификатная ошибка (таймаут, обрыв) — повтора с certifi нет."""
+    tls.error = URLError("сеть недоступна")
+    tls.error_first_n = 1
+
+    response = run("fetch https://example.com/")
+
+    assert response["ok"] is False
+    assert "подключиться" in response["error"]
+    assert len(tls.calls) == 1  # запасной контекст не трогали
+
+
+def test_http_requests_do_not_create_ssl_contexts(tls, net):
+    """Для http контексты SSL не создаются и проверка сертификата не при чём."""
+    net.pages["http://example.com/"] = FakeResponse("<p>Простой http</p>")
+
+
+    response = run("fetch http://example.com/")
+
+    assert response["ok"] is True
+    assert tls.calls == []
+
+
+def test_server_hostname_is_original_domain_even_for_ip_connection():
+    """_Connection: SNI и проверка сертификата видят домен, даже если подключаемся по IP."""
+    conn = web_module._Connection("93.184.216.34", 443, context=ssl.create_default_context(),
+                                  server_hostname="example.com")
+    assert conn.server_hostname == "example.com"
+    assert conn._context.verify_mode == ssl.CERT_REQUIRED
+    assert conn._context.check_hostname is True
+
+
+def test_ipv6_host_is_unwrapped_for_socket(monkeypatch):
+    """IPv6-литерал в скобках снимается перед подключением (иначе socket не поймёт)."""
+    conn = web_module._Connection("[::1]", 443, context=ssl.create_default_context(),
+                                  server_hostname="example.com")
+    seen = {}
+
+    def fake_super_connect(self):
+        seen["host"] = self.host
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", fake_super_connect)
+    conn.connect()
+    assert seen["host"] == "::1"
+
+
+def test_ssl_verification_is_never_disabled_in_web_module():
+    """В коде модуля нет отключения проверки сертификата (grep по исходнику)."""
+    source = Path(web_module.__file__).read_text(encoding="utf-8")
+    # Иначе в проверке сработают сами эти строки, если они есть в модуле.
+    for forbidden in ("verify=False", "verify = False", "CERT_NONE",
+                      "_create_unverified_context", "check_hostname=False",
+                      "check_hostname = False"):
+        assert forbidden not in source, f"в модуле web нельзя: {forbidden}"
+    # А строгие настройки — есть.
+    assert "create_default_context()" in source
+    assert "create_default_context(cafile=certifi.where())" in source
+
+
+def test_no_disabled_certificate_checks_in_repo_modules():
+    """Во всех модулях (не тестах) нет отключения проверки сертификата."""
+    for path in list((ROOT / "modules").rglob("*.py")) + list((ROOT / "core").rglob("*.py")):
+        if path.name.startswith("test_"):
+            continue
+        source = path.read_text(encoding="utf-8")
+        for forbidden in ("verify=False", "CERT_NONE", "_create_unverified_context",
+                          "check_hostname=False", "check_hostname = False"):
+            assert forbidden not in source, f"{path}: нельзя {forbidden}"
+
+
+def test_requirements_has_certifi():
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    lines = [line.strip() for line in requirements.splitlines()]
+    assert any(line.startswith("certifi") for line in lines), lines
