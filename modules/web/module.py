@@ -3,7 +3,8 @@
 Вход (строка), первое слово — действие:
   "fetch <url>"       — скачать страницу и вернуть очищенный текст (без HTML и скриптов)
   "fetch <номер>"     — повторить недавно открытую страницу (номер из ответа search)
-  "search <запрос>"   — поиск: ddgs (DuckDuckGo и др.), затем Wikipedia API,
+  "search <запрос>"   — поиск: ddgs (бэкенды из data/config.json: yahoo, bing,
+                        brave, duckduckgo, mojeek), затем Wikipedia API,
                         затем Brave Search API (если задан BRAVE_API_KEY)
 
 Все адреса проходят через core.safety.safe_url() до запроса и после каждого
@@ -33,10 +34,11 @@ import ssl
 import time
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from core import safety
+from core.config import load_config
 from core.log import log_event
 
 try:  # запасной набор корневых сертификатов (нужен на Windows)
@@ -54,6 +56,16 @@ SEARCH_PAUSE = 2.0
 SEARCH_LIMIT = 10
 SEARCH_WINDOW = 60.0
 SEARCH_TIMES = []  # моменты последних поисков (time.monotonic)
+MAX_BACKEND_TRIES = 4  # не больше 4 попыток ddgs на один запрос
+# Порядок бэкендов по умолчанию (тот же — в data/config.json). backend="auto" не
+# используем: он выбирает бэкенд случайно.
+DEFAULT_BACKENDS = ("yahoo", "bing", "brave", "duckduckgo", "mojeek")
+# Бэкенды ddgs, которые не сработали в этой сессии: {имя: момент неудачи}.
+# Повторно их не пробуем 10 минут.
+FAILED_BACKENDS = {}
+BACKEND_FAIL_TTL = 600.0
+# Заметки ddgs по последнему запросу: чем закончились пропущенные/неудачные бэкенды.
+DDGS_NOTES = []
 BODY_LIMIT = 300
 WIKI_URL = "https://{lang}.wikipedia.org/w/api.php"
 BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
@@ -333,19 +345,110 @@ def _ddgs_reason(exc: Exception) -> str:
     return f"ошибка поиска ({name})"
 
 
+def _configured_backends() -> list:
+    """Порядок бэкендов ddgs из data/config.json (search.backends) или по умолчанию."""
+    try:
+        config = load_config().get("search") or {}
+        listed = config.get("backends") if isinstance(config, dict) else None
+    except Exception:  # noqa: BLE001 — сломанный конфиг не должен ломать поиск
+        listed = None
+    names = [str(name).strip() for name in (listed or []) if str(name).strip()]
+    return names or list(DEFAULT_BACKENDS)
+
+
+def _failed_backends() -> dict:
+    """Бэкенды, которые не сработали меньше 10 минут назад (повторно не пробуем)."""
+    now = time.monotonic()
+    for name, moment in list(FAILED_BACKENDS.items()):
+        if now - moment >= BACKEND_FAIL_TTL:
+            del FAILED_BACKENDS[name]  # через 10 минут пробуем снова
+    return dict(FAILED_BACKENDS)
+
+
+def _mark_backend_failed(name: str) -> None:
+    """Запоминает бэкенд как неудачный (до 10 минут)."""
+    FAILED_BACKENDS[name] = time.monotonic()
+
+
+def _is_relative_href(href: str) -> bool:
+    """True для относительной ссылки (\\"/go/v1/...\\", \\"/url?q=...\\") или без неё."""
+    href = (href or "").strip()
+    return not href.lower().startswith(("http://", "https://"))
+
+
+def _ddgs_backend_reason(exc: Exception) -> str:
+    """Причина, по которой бэкенд ddgs не ответил, одной короткой строкой."""
+    text = str(exc)
+    name = type(exc).__name__
+    lowered = text.lower()
+    if "no results found" in lowered:
+        return "нет результатов"
+    if "ratelimit" in name.lower() or "ratelimit" in lowered or "rate limit" in lowered:
+        return "превышен лимит запросов (ratelimit)"
+    if "timeout" in name.lower() or "timed out" in lowered or "таймаут" in lowered:
+        return "таймаут"
+    return f"ошибка поиска ({name})"
+
+
 def _search_ddgs(query: str) -> list:
-    """Поиск через ddgs: DDGS().text(query, max_results=5, backend="auto")."""
+    """Поиск через ddgs по бэкендам из конфига: yahoo -> bing -> brave -> ...
+
+    DDGSException("No results found") и результаты только с относительными
+    ссылками считаются неудачей — идём к следующему бэкенду. Пауза 2 секунды
+    между попытками, не больше 4 попыток на запрос. Бэкенды, которые не
+    сработали, запоминаются в сессии на 10 минут и больше не пробуются.
+    """
     try:
         ddgs = _ddgs_module()
     except ImportError as exc:
         raise _SourceError("библиотека ddgs не установлена (pip install -r requirements.txt)") from exc
-    try:
-        # verify=True и timeout=10: проверку сертификата не отключаем никогда.
-        engine = ddgs.DDGS(timeout=safety.WEB_TIMEOUT, verify=True)
-        found = engine.text(query, max_results=MAX_RESULTS, backend="auto")
-    except Exception as exc:  # noqa: BLE001 — любой сбой ddgs ведёт к следующему источнику
-        raise _SourceError(_ddgs_reason(exc)) from exc
-    return [_row(item.get("title"), item.get("href"), item.get("body")) for item in (found or [])]
+
+    failed = _failed_backends()
+    backends = _configured_backends()
+    notes = []
+    tries = 0
+    last_attempt = None
+    for backend in backends:
+        if backend in failed:
+            notes.append(f"ddgs[{backend}]: пропущен (не сработал меньше 10 минут назад)")
+            continue
+        if tries >= MAX_BACKEND_TRIES:
+            break
+        if last_attempt is not None:
+            wait = SEARCH_PAUSE - (time.monotonic() - last_attempt)
+            if wait > 0:
+                time.sleep(wait)  # пауза 2 секунды между попытками
+        tries += 1
+        last_attempt = time.monotonic()
+        try:
+            # verify=True и timeout=10: проверку сертификата не отключаем никогда.
+            engine = ddgs.DDGS(timeout=safety.WEB_TIMEOUT, verify=True)
+            found = engine.text(query, max_results=MAX_RESULTS, backend=backend)
+        except Exception as exc:  # noqa: BLE001 — сбой бэкенда ведёт к следующему
+            reason = _ddgs_backend_reason(exc)
+            notes.append(f"ddgs[{backend}]: {reason}")
+            _mark_backend_failed(backend)
+            continue
+
+        rows = [_row(item.get("title"), item.get("href"), item.get("body"))
+                for item in (found or [])]
+        rows = [row for row in rows if row["title"] and row["href"]]
+        if not rows:
+            notes.append(f"ddgs[{backend}]: нет результатов")
+            _mark_backend_failed(backend)
+            continue
+        if all(_is_relative_href(row["href"]) for row in rows):
+            # Bing/Brave иногда отдают только относительные ссылки — это неудача.
+            notes.append(f"ddgs[{backend}]: только относительные ссылки")
+            _mark_backend_failed(backend)
+            continue
+        good = [row for row in rows if not _is_relative_href(row["href"])]
+        DDGS_NOTES.extend(notes)
+        return good
+
+    if notes:
+        raise _SourceError("; ".join(notes))
+    return []
 
 
 def _wikipedia_lang(query: str) -> str:
@@ -426,6 +529,46 @@ def _wait_search_slot() -> None:
     SEARCH_TIMES.append(time.monotonic())
 
 
+PATH_SAFE = "/%:@&=+$,;~-._!*'()"
+QUERY_SAFE = "=&%+/?:@,;~-._!*'()"
+
+
+def _encode_url(url: str) -> str:
+    """Готовит URL к запросу: punycode для домена, quote для пути и параметров.
+
+    В результатах поиска бывают ссылки с кириллицей, например
+    https://ru.wikipedia.org/wiki/Кошка. Домен переводим в punycode
+    (xn--...), путь и параметры — в %D0%9A... (пробелы и всё не-ASCII).
+    Уже закодированные адреса не портим: % и / в пути остаются как есть.
+    """
+    url = (url or "").strip()
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if "://" not in url:
+        return url
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc
+    if parts.hostname:
+        try:
+            host = parts.hostname.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            host = parts.hostname
+        # userinfo (если есть) и порт сохраняем как были.
+        userinfo = ""
+        if "@" in netloc:
+            userinfo = netloc.rsplit("@", 1)[0] + "@"
+        port = f":{parts.port}" if parts.port else ""
+        netloc = f"{userinfo}{host}{port}"
+    path = quote(parts.path, safe=PATH_SAFE)
+    query = quote(parts.query, safe=QUERY_SAFE)
+    fragment = quote(parts.fragment, safe=PATH_SAFE)
+    return urlunsplit((scheme, netloc, path, query, fragment))
+
+
 def _remember_url(link: str) -> None:
     """Запоминает адрес для «fetch <номер>» (только последние MAX_LAST_URLS)."""
     if link in LAST_URLS:
@@ -446,6 +589,7 @@ def search(query: str) -> str:
     if not query:
         raise ValueError("пустой поисковый запрос")
     _wait_search_slot()
+    DDGS_NOTES.clear()
 
     notes = []
     source = ""
@@ -482,6 +626,8 @@ def search(query: str) -> str:
         title, href, body = row["title"], row["href"], row["body"]
         if not title or not href:
             continue
+        # Кириллица в пути и домене -> %XX и punycode, иначе запрос не уйдёт.
+        href = _encode_url(href)
         try:
             # Ссылка из чужого поиска: только http/https и только публичный адрес.
             safety.safe_url(href)
@@ -504,7 +650,11 @@ def search(query: str) -> str:
         raise ValueError(message)
     if skipped:
         lines.append(f"Пропущено недопустимых ссылок: {skipped}")
-    lines.extend(notes)
+    # Причины неудач: заметки ddgs (если ddgs ответил не с первого бэкенда) + шаги.
+    if source == "ddgs":
+        lines.extend(DDGS_NOTES)
+    else:
+        lines.extend(notes)
     lines.append(f"Источник: {source}")
     log_event(f"web: поиск через {source}; отброшено ссылок: {skipped}")
     return "\n".join(lines)
@@ -522,6 +672,7 @@ def fetch(url: str) -> str:
         url = LAST_URLS[index - 1]
     if "://" not in url:
         raise ValueError(f"нужен полный адрес http:// или https://: {url}")
+    url = _encode_url(url)
     page, final_url = _download(url, safety.WEB_MAX_BYTES, safety.WEB_TIMEOUT,
                                 safety.WEB_MAX_REDIRECTS)
     text = html_to_text(page)

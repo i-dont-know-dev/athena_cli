@@ -138,6 +138,7 @@ def _run_web_questions(model_name: str, max_steps: int, questions: list):
     saved_last = list(web_module.LAST_URLS)
     saved_ddgs = web_module._ddgs_module
     saved_times = list(web_module.SEARCH_TIMES)
+    saved_failed = dict(web_module.FAILED_BACKENDS)
     try:
         for item in questions:
             pages.clear()
@@ -160,6 +161,8 @@ def _run_web_questions(model_name: str, max_steps: int, questions: list):
             run_globals["_open"] = fake_open
             run_globals["LAST_URLS"].clear()
             run_globals["SEARCH_TIMES"].clear()
+            run_globals["FAILED_BACKENDS"].clear()
+            run_globals["DDGS_NOTES"].clear()
             run_globals["time"].sleep = lambda seconds: None
             if item.get("search"):
                 run_globals["_ddgs_module"] = _web_search_stub(
@@ -178,6 +181,8 @@ def _run_web_questions(model_name: str, max_steps: int, questions: list):
         safety._getaddrinfo = saved_resolve
         web_module.LAST_URLS[:] = saved_last
         web_module.SEARCH_TIMES[:] = saved_times
+        web_module.FAILED_BACKENDS.clear()
+        web_module.FAILED_BACKENDS.update(saved_failed)
     return correct, failures
 
 

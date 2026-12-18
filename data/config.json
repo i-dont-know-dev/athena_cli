@@ -4,5 +4,14 @@
   "update": {
     "repo": "i-dont-know-dev/athena_cli",
     "branch": "arena/e1d6918f-athena-cli"
+  },
+  "search": {
+    "backends": [
+      "yahoo",
+      "bing",
+      "brave",
+      "duckduckgo",
+      "mojeek"
+    ]
   }
 }

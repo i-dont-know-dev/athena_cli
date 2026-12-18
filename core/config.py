@@ -6,7 +6,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = ROOT / "data" / "config.json"
 
-DEFAULTS = {"active_model": "rules_v0", "max_steps": 10}
+DEFAULTS = {
+    "active_model": "rules_v0",
+    "max_steps": 10,
+    # Порядок бэкендов поиска (модуль web): backend="auto" не используем — он случайный.
+    "search": {"backends": ["yahoo", "bing", "brave", "duckduckgo", "mojeek"]},
+}
 
 
 def load_config() -> dict:
