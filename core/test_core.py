@@ -5,6 +5,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -16,18 +18,21 @@ from core.registry import Registry, load_modules  # noqa: E402
 from core.router import Router  # noqa: E402
 
 
+@pytest.mark.smoke
 def test_protocol_shapes():
     assert make_request("math", "2+2") == {"module": "math", "input": "2+2"}
     assert ok(8) == {"ok": True, "result": "8", "error": None}
     assert error("беда") == {"ok": False, "result": None, "error": "беда"}
 
 
+@pytest.mark.smoke
 def test_protocol_normalize_accepts_loose_modules():
     assert normalize({"result": "5"}) == {"ok": True, "result": "5", "error": None}
     assert normalize({"ok": False, "error": "x"})["ok"] is False
     assert normalize("не словарь")["ok"] is False
 
 
+@pytest.mark.smoke
 def test_router_catches_module_exceptions_and_missing_modules():
     registry = Registry()
 
@@ -59,6 +64,7 @@ def _make_module(folder: Path, name: str, result: str):
     )
 
 
+@pytest.mark.smoke
 def test_load_modules_skips_broken_and_registers_good(tmp_path):
     _make_module(tmp_path / "good", "good", "ок")
     broken = tmp_path / "broken"
@@ -73,6 +79,7 @@ def test_load_modules_skips_broken_and_registers_good(tmp_path):
     assert registry.get("good")["run"]("x")["result"] == "ок"
 
 
+@pytest.mark.smoke
 def test_build_registry_common_modules_present():
     registry = build_registry()
     assert "math" in registry.names()
@@ -81,6 +88,7 @@ def test_build_registry_common_modules_present():
     assert registry.get("files")["origin"] == "common"
 
 
+@pytest.mark.smoke
 def test_model_modules_override_common(tmp_path):
     # Подменяем общий math модулем модели — должен победить модуль модели.
     model_dir = tmp_path / "my_model"
@@ -106,6 +114,7 @@ def test_model_modules_override_common(tmp_path):
     assert agent.ask("что-нибудь")["final"] == "от модели"
 
 
+@pytest.mark.smoke
 def test_broken_model_is_skipped(tmp_path):
     broken = tmp_path / "broken_model"
     broken.mkdir()
@@ -119,6 +128,7 @@ def test_broken_model_is_skipped(tmp_path):
     assert discover_models(tmp_path) == {}
 
 
+@pytest.mark.smoke
 def test_repo_models_load_and_switch(tmp_path):
     agent = Agent(active_model="rules_v0", max_steps=10)
     assert agent.model is not None
@@ -131,6 +141,7 @@ def test_repo_models_load_and_switch(tmp_path):
     assert agent.model.name == "rules_v0"
 
 
+@pytest.mark.smoke
 def test_loop_respects_step_limit():
     class LoopingModel:
         name = "loop"
@@ -146,12 +157,14 @@ def test_loop_respects_step_limit():
     assert len(outcome["trace"]) == 3
 
 
+@pytest.mark.smoke
 def test_loop_reports_module_error_to_brain():
     outcome = Agent(active_model="rules_v0").ask("реши 1/0")
     assert outcome["steps"] == 2
     assert outcome["final"].startswith("Не получилось")
 
 
+@pytest.mark.smoke
 def test_brain_routes_file_commands_to_files_module(tmp_path, monkeypatch):
     from core import safety
 
@@ -178,6 +191,7 @@ def test_brain_routes_file_commands_to_files_module(tmp_path, monkeypatch):
     assert agent.ask("реши x+3=11")["final"] == "x=8"
 
 
+@pytest.mark.docs
 def test_md_and_json_have_no_escaping_artifacts():
     """В *.md, *.json и *.jsonl нет артефактов экранирования: «\\_» и «\\\\»."""
     bad = []
@@ -196,6 +210,7 @@ def test_md_and_json_have_no_escaping_artifacts():
     assert bad == [], "артефакты экранирования: " + "; ".join(bad)
 
 
+@pytest.mark.docs
 def test_readme_is_clean_and_has_no_double_backslashes():
     """README.md не содержит «\\_» и «\\\\» и содержит обычные пути с «_»."""
     text = (ROOT / "README.md").read_text(encoding="utf-8")

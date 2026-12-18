@@ -18,6 +18,14 @@ if str(ROOT) not in sys.path:
 from core import log as athena_log  # noqa: E402
 from core import updater  # noqa: E402
 
+
+def pytest_configure(config):
+    """Регистрирует маркеры, чтобы pytest не ругался на неизвестные."""
+    config.addinivalue_line(
+        "markers", "smoke: быстрые проверки ядра (protocol, router, loader, safety, math, files)"
+    )
+    config.addinivalue_line("markers", "docs: проверка текстов README и других документов")
+
 # Настоящие пути на диске: нужны тесту, который проверяет их неизменность.
 REAL_LOG_FILE = ROOT / "data" / "logs" / "athena.log"
 REAL_VERSION_FILE = ROOT / "data" / "version.json"

@@ -25,6 +25,9 @@ NEW_SHA = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 REPO = "i-dont-know-dev/athena_cli"
 BRANCH = "arena/e1d6918f-athena-cli"
 
+# Быстрые проверки: только эти тесты запускаются после обновления.
+pytestmark = pytest.mark.smoke
+
 
 @pytest.fixture(autouse=True)
 def no_real_pip(monkeypatch):
@@ -944,7 +947,11 @@ def test_parse_pytest_output_variants():
 
 
 def test_run_pytest_quiet_ok(tmp_path, capsys):
-    (tmp_path / "test_ok.py").write_text("def test_one():\n    assert 1 == 1\n\ndef test_two():\n    assert 2 == 2\n", encoding="utf-8")
+    (tmp_path / "test_ok.py").write_text(
+        "import pytest\npytestmark = pytest.mark.smoke\n\n"
+        "def test_one():\n    assert 1 == 1\n\ndef test_two():\n    assert 2 == 2\n",
+        encoding="utf-8",
+    )
 
     code = updater._run_pytest(tmp_path)
 
@@ -956,7 +963,7 @@ def test_run_pytest_quiet_ok(tmp_path, capsys):
 
 
 def test_run_pytest_quiet_fail_shows_only_names_and_reasons(tmp_path, capsys):
-    body = "def test_ok():\n    assert 1 == 1\n\n"
+    body = "import pytest\npytestmark = pytest.mark.smoke\n\ndef test_ok():\n    assert 1 == 1\n\n"
     for i in range(6):
         body += f"def test_bad{i}():\n    assert {i} == -1\n\n"
     (tmp_path / "test_many.py").write_text(body, encoding="utf-8")
@@ -985,7 +992,10 @@ def test_update_flow_prints_one_line_test_result(tmp_path, monkeypatch, capsys):
     """Полный цикл обновления: в консоли «Проверка тестов: OK (N passed)»."""
     project = _make_project(tmp_path)
     _install_fake_network(monkeypatch, zip_data=_zip_bytes(_base_files()))
-    (project / "test_smoke.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+    (project / "test_smoke.py").write_text(
+        "import pytest\npytestmark = pytest.mark.smoke\n\ndef test_ok():\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
 
     result = updater.check_and_update(root=project, confirm_func=_answers(True))
 
@@ -993,6 +1003,7 @@ def test_update_flow_prints_one_line_test_result(tmp_path, monkeypatch, capsys):
     assert result["status"] == "updated"
     assert "Проверка тестов: OK (1 passed)" in out
     assert "Проверка тестов: ПРОВАЛ" not in out
+    assert "Предупреждение" not in out
     assert (project / "data" / "logs" / "update_tests.log").is_file()
     # В плане не больше 5 файлов в списке: список изменённых в фикстуре короткий.
     assert "изменённые файлы" in out
@@ -1212,3 +1223,121 @@ def test_apply_plan_does_not_escape_underscores_or_backslashes(tmp_path):
     assert installed == ["docs/note.md"]
     assert (project / "docs" / "note.md").read_bytes() == content.encode("utf-8")
     assert updater.verify_installed(project, archive_files, installed) == 1
+
+
+# ---------- 23. маркеры smoke/docs: docs-падение не откатывает ----------
+
+def _project_with_marked_tests(tmp_path, monkeypatch, smoke_body: str, docs_body: str):
+    """Проект для обновления + test_smoke.py и test_docs.py с нужными маркерами."""
+    project = _make_project(tmp_path)
+    new_files = dict(_base_files())
+    new_files["test_smoke.py"] = "import pytest\npytestmark = pytest.mark.smoke\n\n" + smoke_body
+    new_files["test_docs.py"] = "import pytest\npytestmark = pytest.mark.docs\n\n" + docs_body
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+    return project
+
+
+def test_docs_failure_does_not_rollback_and_prints_warning(tmp_path, monkeypatch, capsys):
+    """Упавший docs-тест (README) — только предупреждение, обновление установлено."""
+    project = _project_with_marked_tests(
+        tmp_path, monkeypatch,
+        smoke_body="def test_ok():\n    assert 1 == 1\n",
+        docs_body="def test_readme_is_clean():\n    assert 'x' in 'abc'\n",
+    )
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True))
+
+    out = capsys.readouterr().out
+    assert result["status"] == "updated"
+    assert "Проверка тестов: OK (1 passed)" in out
+    assert "Предупреждение: проблема в README (см. data/logs/update_tests.log)" in out
+    assert "откатана" not in out
+    # version.json обновлён, новый README установлен.
+    version = json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))
+    assert version["sha"] == NEW_SHA
+    assert (project / "README.md").read_text(encoding="utf-8") == _base_files()["README.md"]
+    # Упавший docs-тест виден в логе тестов.
+    log_text = (project / "data" / "logs" / "update_tests.log").read_text(encoding="utf-8")
+    assert "test_readme_is_clean" in log_text
+
+
+def test_smoke_failure_rolls_back_and_shows_test_name_and_reason(tmp_path, monkeypatch, capsys):
+    """Упавший smoke-тест откатывает обновление, в сообщении — имя теста и причина."""
+    project = _project_with_marked_tests(
+        tmp_path, monkeypatch,
+        smoke_body="def test_math_is_broken():\n    assert 2 + 2 == 5\n",
+        docs_body="def test_docs_ok():\n    assert True\n",
+    )
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True))
+
+    out = capsys.readouterr().out
+    assert result["status"] == "rolled_back"
+    assert "откатана к прежней" in out
+    # Имя упавшего теста и первая строка причины, а не только «ПРОВАЛ (1 failed)».
+    assert "test_math_is_broken" in out
+    assert "assert (2 + 2) == 5" in out  # первая строка причины падения
+    assert "test_math_is_broken" in result["failed_test"]
+    assert "Упал тест: " in out
+    # Откат: старый README и старый version.json на месте.
+    assert (project / "README.md").read_text(encoding="utf-8") == _old_files()["README.md"]
+    assert json.loads((project / "data" / "version.json").read_text(encoding="utf-8"))["sha"] == OLD_SHA
+    # Новые тестовые файлы удалены.
+    assert not (project / "test_smoke.py").exists()
+    assert not (project / "test_docs.py").exists()
+
+
+def test_docs_failure_warning_in_run_pytest_is_one_line(tmp_path, capsys):
+    """_run_pytest: smoke ок, docs упал → код 0 и ровно одна строка предупреждения."""
+    (tmp_path / "test_smoke.py").write_text(
+        "import pytest\npytestmark = pytest.mark.smoke\n\ndef test_ok():\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_docs.py").write_text(
+        "import pytest\npytestmark = pytest.mark.docs\n\ndef test_readme():\n    assert 'рыба' in 'нет'\n",
+        encoding="utf-8",
+    )
+
+    code = updater._run_pytest(tmp_path)
+
+    assert code == 0
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
+    assert lines[0] == "Проверка тестов: OK (1 passed)"
+    warnings = [l for l in lines if l.startswith("Предупреждение")]
+    assert warnings == ["Предупреждение: проблема в README (см. data/logs/update_tests.log)"]
+    # Вывода docs-прогона (ПРОВАЛ, FAILURES) в консоли нет.
+    assert not any("ПРОВАЛ" in l or "FAILURES" in l for l in lines)
+
+
+def test_no_marked_tests_is_not_treated_as_failure(tmp_path, capsys):
+    """Проект без smoke/docs-тестов (pytest код 5 «deselected») — не поломка."""
+    (tmp_path / "test_plain.py").write_text(
+        "def test_nothing_marked():\n    assert True\n", encoding="utf-8"
+    )
+
+    code = updater._run_pytest(tmp_path)
+
+    assert code == 0  # не поломка: обновление можно ставить
+    out = capsys.readouterr().out
+    assert "Проверка тестов: подходящих тестов нет" in out
+    assert "Предупреждение" not in out
+    assert "ПРОВАЛ" not in out
+
+
+def test_run_pytest_events_ok_then_docs_warning_flow(tmp_path, monkeypatch, capsys):
+    """Только docs-тесты и все зелёные → обновление без предупреждений."""
+    project = _project_with_marked_tests(
+        tmp_path, monkeypatch,
+        smoke_body="def test_ok():\n    assert 1 == 1\n",
+        docs_body="def test_docs_ok():\n    assert True\n",
+    )
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True))
+
+    out = capsys.readouterr().out
+    assert result["status"] == "updated"
+    assert "Предупреждение" not in out
+    # Лог остался от smoke-прогона (docs-прогон зелёный его не затирает).
+    log_text = (project / "data" / "logs" / "update_tests.log").read_text(encoding="utf-8")
+    assert "1 passed" in log_text
+    assert "test_docs_ok" not in log_text

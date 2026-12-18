@@ -7,7 +7,9 @@
   4) сделать бэкап кода в data/backups/<старый_sha>/;
   5) установить файлы; run.py и core/updater.py кладутся как *.new на следующий запуск;
   6) если менялся requirements.txt — предложить pip install -r requirements.txt;
-  7) прогнать python -m pytest -x -q: упало -> откат из бэкапа, version.json не трогаем;
+  7) прогнать быстрые тесты python -m pytest -m smoke: упало -> откат из бэкапа,
+     version.json не трогаем; docs-тесты (README и т.п.) идут отдельно — их падение
+     только предупреждение, без отката;
   8) прошло -> обновить data/version.json.
 
 Защищённые пути (PROTECTED) не перезаписываются и не удаляются никогда.
@@ -49,6 +51,10 @@ PLAN_MAX_ITEMS = 5
 # Сколько упавших тестов показывать в консоли (остальные — в лог).
 MAX_SHOWN_FAILURES = 5
 TESTS_LOG = Path("data") / "logs" / "update_tests.log"  # путь относительно корня проекта
+NO_TESTS_CODE = 5  # pytest: ни один тест не выбран (например, нет smoke-тестов)
+# Последний итог _run_pytest: {"smoke": (код, итог), "docs": (код, итог)}.
+# Нужен, чтобы показать упавший тест и причину в сообщении об откате.
+LAST_TESTS = {}
 
 DEFAULT_UPDATE = {
     "repo": "i-dont-know-dev/athena_cli",
@@ -601,32 +607,57 @@ def _parse_pytest_output(output: str) -> dict:
     return {"passed": passed, "failed": failed, "failed_tests": failed_tests}
 
 
-def _run_pytest(root) -> int:
-    """python -m pytest -q --tb=line: в консоль — короткая сводка, полный вывод — в лог."""
+def _pytest_command(marker: str) -> list:
+    """Команда pytest: тихий вывод, короткая причина падения, только свои тесты.
+
+    Предупреждение о неизвестном маркере глушим: маркеры задаёт conftest.py проекта,
+    а в старом проекте (до этого обновления) его ещё нет.
+    """
+    return [sys.executable, "-m", "pytest", "-q", "--tb=line",
+            "--ignore=data/backups", "--ignore=.venv", "-m", marker,
+            "-W", "ignore::pytest.PytestUnknownMarkWarning"]
+
+
+def _run_pytest_marker(root, marker: str, quiet: bool = False,
+                       save_log: bool = True) -> tuple:
+    """Один прогон pytest с маркером: печатает итог, возвращает (код, итог).
+
+    quiet=True — в консоль ничего не печатаем (docs-тесты: там своё предупреждение).
+    save_log=False — не перезаписываем data/logs/update_tests.log, если docs-тесты
+    прошли (или их нет): лог остаётся от smoke-прогона.
+    Полный вывод pytest пишется в data/logs/update_tests.log.
+    """
     root = Path(root)
     process = subprocess.run(
         # data/backups/ и .venv/ пропускаем: в бэкапах лежат копии тестов,
         # и pytest падал бы на дублирующихся модулях (import file mismatch).
-        [sys.executable, "-m", "pytest", "-q", "--tb=line",
-         "--ignore=data/backups", "--ignore=.venv"],
+        _pytest_command(marker),
         cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     parts = [(process.stdout or "").strip(), (process.stderr or "").strip()]
     output = "\n".join(part for part in parts if part)
 
+    summary = _parse_pytest_output(output)
+    if process.returncode == NO_TESTS_CODE and not quiet:
+        # Ни один тест не выбран маркером — это не поломка.
+        print("Проверка тестов: подходящих тестов нет")
+        return process.returncode, summary
+
     # Полный вывод pytest — в data/logs/update_tests.log (UTF-8).
     log_path = _tests_log_path(root)
     saved = True
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(output + "\n", encoding="utf-8")
-    except OSError:
-        saved = False
+    if save_log or process.returncode not in (0, NO_TESTS_CODE):
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(output + "\n", encoding="utf-8")
+        except OSError:
+            saved = False
 
-    summary = _parse_pytest_output(output)
+    if quiet:
+        return process.returncode, summary
     if process.returncode == 0:
         print(f"Проверка тестов: OK ({summary['passed']} passed)")
-        return 0
+        return 0, summary
 
     print(f"Проверка тестов: ПРОВАЛ ({summary['failed']} failed)")
     failing = summary["failed_tests"]
@@ -642,7 +673,40 @@ def _run_pytest(root) -> int:
         for line in [l for l in output.splitlines() if l.strip()][-3:]:
             print(f"  {line}")
     print(f"Полный вывод: {TESTS_LOG.as_posix()}" if saved else "Не удалось записать лог тестов.")
-    return process.returncode
+    return process.returncode, summary
+
+
+def _run_pytest(root) -> int:
+    """Быстрые тесты после обновления (маркер smoke) + отдельный прогон docs.
+
+    Возвращает код smoke-прогона: 0 — можно обновляться. Падение docs-теста
+    (README и подобные) обновление не откатывает — печатается предупреждение.
+    """
+    LAST_TESTS.clear()
+    smoke_code, smoke = _run_pytest_marker(root, "smoke")
+    LAST_TESTS["smoke"] = (smoke_code, smoke)
+    # Нет smoke-тестов (код 5, «deselected») — это не поломка обновления.
+    if smoke_code not in (0, NO_TESTS_CODE):
+        return smoke_code
+    if smoke_code == NO_TESTS_CODE:
+        return 0
+
+    docs_code, docs = _run_pytest_marker(root, "docs", quiet=True, save_log=False)
+    LAST_TESTS["docs"] = (docs_code, docs)
+    if docs_code not in (0, NO_TESTS_CODE):
+        # Падение docs-теста (README и подобные) — только предупреждение, без отката.
+        print(f"Предупреждение: проблема в README (см. {TESTS_LOG.as_posix()})")
+    return smoke_code
+
+
+def _failure_reason() -> str:
+    """Первая причина падения из последнего прогона: «<тест>: <assert ...>»."""
+    for marker in ("smoke", "docs"):
+        code, summary = LAST_TESTS.get(marker, (0, {}))
+        if code and code != NO_TESTS_CODE and summary.get("failed_tests"):
+            name, reason = summary["failed_tests"][0]
+            return f"{name}: {reason}" if reason else name
+    return ""
 
 
 def _pip_install(root) -> int:
@@ -680,6 +744,7 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
     root = Path(root)
     confirm = confirm_func or safety.confirm
     runner = runner or _run_pytest
+    LAST_TESTS.clear()
 
     settings = load_settings(root)
     repo, branch = settings["repo"], settings["branch"]
@@ -775,9 +840,14 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
 
         if test_code != 0:
             rollback(root, backup_dir, plan)
-            log_update(new_sha, "тесты/установка не прошли, выполнен откат")
+            reason = _failure_reason()
+            log_update(new_sha, f"тесты/установка не прошли, выполнен откат: {reason}" if reason
+                       else "тесты/установка не прошли, выполнен откат")
             print("Тесты после обновления не прошли — версия откатана к прежней. version.json не изменён.")
-            return {"status": "rolled_back", "sha": old_sha, "failed_sha": new_sha, "plan": plan}
+            if reason:
+                print(f"Упал тест: {reason}")
+            return {"status": "rolled_back", "sha": old_sha, "failed_sha": new_sha,
+                    "plan": plan, "failed_test": reason}
 
         write_version(root, new_sha)
         log_update(new_sha, f"Athena обновлена до {_full(new_sha)}")

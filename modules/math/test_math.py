@@ -11,6 +11,9 @@ math_module = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(math_module)
 run = math_module.run
 
+# Быстрые проверки: только эти тесты запускаются после обновления.
+pytestmark = pytest.mark.smoke
+
 
 @pytest.mark.parametrize(
     "query, expected",

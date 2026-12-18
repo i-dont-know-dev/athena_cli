@@ -19,6 +19,9 @@ files_module = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(files_module)
 run = files_module.run
 
+# Быстрые проверки: только эти тесты запускаются после обновления.
+pytestmark = pytest.mark.smoke
+
 
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
