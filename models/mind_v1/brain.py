@@ -24,7 +24,9 @@ from pathlib import Path
 
 from core import memory, safety
 from core.mind import grammar
+from core.mind.grammar_check import check_text, looks_like_task
 from core.mind.knowledge import KnowledgeBase, knowledge_file
+from core.mind.spelling import SpellChecker
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 # Режим размышлений: показывать мысли (think-шаги) — по умолчанию да.
@@ -561,10 +563,14 @@ def _facts_summary(kb: KnowledgeBase, limit: int = 8) -> list:
 
 def think(state: dict) -> dict:
     """Возвращает шаг: мысль ({"think"}), вызов модуля ({"call"}) или ответ ({"final"})."""
-    text = str(state.get("input", "")).strip()
+    original_text = str(state.get("input", "")).strip()
     results = _results(state)
     history = state.get("history", []) or []
     kb = KnowledgeBase()
+    checker = _spell_checker(kb)
+    hearing = _hear(original_text, checker)
+    # Слушаем исправленный текст: «превет» -> «привет», «x+3=11» не трогаем.
+    text = hearing["fixed"] if hearing["changed"] else original_text
     settings = _load_state()
     show_thoughts = bool(settings.get("think", THINK_DEFAULT))
     step = int(state.get("step", 1) or 1)
@@ -599,6 +605,14 @@ def think(state: dict) -> dict:
         if response.get("ok"):
             return {"final": str(response.get("result"))}
         return {"final": f"Не получилось: {response.get('error')}"}
+
+    if _is_hearing_test(original_text):
+        return _fix_by_request(original_text, kb, show_thoughts, step)
+
+    if _has_real_errors(hearing):
+        # «Идеальный слух»: человек написал с ошибками — отвечаем его же фразой
+        # без ошибок и говорим, что услышали именно так.
+        return _hearing_answer(hearing, kb, show_thoughts, step, state)
 
     if not text:
         return {"final": "Спроси что-нибудь — я умею считать, читать файлы и искать в интернете."}
@@ -704,6 +718,249 @@ def think(state: dict) -> dict:
                      "в интернете — скажи, что нужно."}
 
 
+# ---------- идеальный слух: опечатки и грамматика ----------
+
+EXTRA_KNOWN_WORDS = (
+    "athena", "афина", "агент", "агенты", "агента", "агенту", "агентом",
+    "модель", "модели", "моделей", "моделью", "моделях", "модуль", "модули",
+    "модулей", "модуля", "модулях", "модулем", "конфиг", "конфига", "конфиге",
+    "конфигурация", "конфигурации", "терминал", "терминале", "терминала",
+    "команда", "команды", "команд", "команду", "командой", "командах",
+    "файл", "файлы", "файлов", "файла", "файлу", "файлом", "файлах",
+    "папка", "папки", "папок", "папку", "папкой", "папке", "папках",
+    "память", "памяти", "памятью", "знание", "знания", "знаний", "знаниям",
+    "мысль", "мысли", "мыслей", "мыслях", "журнал", "журнала", "журнале",
+    "конспект", "конспекта", "конспекте", "тема", "темы", "тем", "тему", "теме",
+    "поиск", "поиска", "поиске", "интернет", "интернета", "интернете",
+    "сайт", "сайта", "сайте", "ссылка", "ссылки", "ссылку", "ссылке",
+    "вопрос", "вопроса", "вопросе", "вопросы", "вопросов", "ответ", "ответа",
+    "ответе", "ответы", "ответов", "слово", "слова", "слов", "слову", "слове",
+    "буква", "буквы", "букв", "букву", "букве", "ошибка", "ошибки", "ошибок",
+    "ошибку", "ошибке", "опечатка", "опечатки", "опечаток", "опечатку",
+    "исправление", "исправления", "исправлений", "проверка", "проверки",
+    "текст", "текста", "тексте", "тексты", "фраза", "фразы", "фраз", "фразу",
+    "предложение", "предложения", "предложений", "грамматика", "грамматики",
+    "пунктуация", "пунктуации", "запятая", "запятые", "запятых", "точка",
+    "точки", "точек", "пробел", "пробелы", "пробелов", "пробела",
+    "python", "питон", "питона", "питоне", "код", "кода", "коде", "программа",
+    "программы", "программ", "программу", "программе", "данные", "данных",
+    "система", "системы", "систем", "системе", "компьютер", "компьютера",
+    "компьютере", "компьютеры", "компьютеров", "ноутбук", "ноутбука",
+    "телефон", "телефона", "телефоне", "интерфейс", "интерфейса",
+    "клавиатура", "клавиатуры", "экран", "экрана", "экране", "мышь", "мыши",
+    "сеть", "сети", "сетью", "сервер", "сервера", "сервере",
+    "пользователь", "пользователя", "пользователю", "пользователи",
+    "собеседник", "собеседника", "собеседнику", "помощник", "помощника",
+    "разговор", "разговора", "разговоре", "диалог", "диалога", "беседа",
+    "беседы", "беседу", "сессия", "сессии", "сессию", "история", "истории",
+    "историю", "память", "памяти", "настройка", "настройки", "настроек",
+    "настройку", "обновление", "обновления", "обновлений", "версия", "версии",
+    "версию", "запуск", "запуска", "запуске", "запустить", "запускает",
+    "установить", "установка", "установки", "работа", "работы", "работу",
+    "работе", "работает", "работают", "работать", "тест", "теста", "тесте",
+    "тесты", "тестов", "проверить", "проверяет", "проверяют", "проверка",
+    "пример", "примера", "примере", "примеры", "примеров",
+)
+
+def _spell_checker(kb: KnowledgeBase) -> SpellChecker:
+    """Словарь: встроенный + слова из базы знаний (имена, понятия)."""
+    checker = SpellChecker()
+    for fact in kb.facts:
+        for field in ("subject_text", "object_text"):
+            word = str(fact.get(field) or "").strip()
+            if word:
+                checker.add_word(word)
+    # Свои слова тоже не считаем опечатками: имена, бренды, термины из разговора.
+    for word in EXTRA_KNOWN_WORDS:
+        checker.add_word(word)
+    return checker
+
+
+def _looks_like_code(text: str) -> bool:
+    """Задачи (математика, файлы, интернет) не прогоняем через слух целиком."""
+    return looks_like_task(text)
+
+
+def _hear(text: str, checker: SpellChecker) -> dict:
+    """Разбирает реплику «на слух»: опечатки и грамматика.
+
+    Возвращает {original, fixed, corrections, issues, changed}. Для команд
+    (реши x+3=11) исправляется только грамматика-пунктуация, слова не трогаем.
+    """
+    original = text or ""
+    if not original.strip():
+        return {"original": original, "fixed": original, "corrections": [],
+                "issues": [], "changed": False}
+    spell = checker.fix_text(original)
+    if _looks_like_code(original):
+        # Задачи: исправляем только опечатки в словах («сколько будeт» -> «сколько будет»),
+        # а регистр/точку не навязываем — выражение не должно пострадать.
+        return {"original": original, "fixed": spell["fixed"],
+                "corrections": spell["corrections"], "issues": [],
+                "changed": bool(spell["changed"]), "task": True}
+    gram = check_text(spell["fixed"])
+    return {
+        "original": original,
+        "fixed": gram["fixed"],
+        "corrections": spell["corrections"],
+        "issues": gram["issues"],
+        "changed": bool(spell["changed"] or gram["changed"]),
+        "task": False,
+    }
+
+
+def _hearing_report(hearing: dict, show_thoughts: bool, step: int):
+    """Мысль о том, что услышано с ошибками: что за опечатки и что не так."""
+    if not hearing.get("changed") and not hearing.get("corrections") \
+            and not hearing.get("issues"):
+        return None
+    parts = []
+    for item in hearing.get("corrections") or []:
+        parts.append(f"«{item['original']}» -> «{item['fixed']}»")
+    if hearing.get("issues"):
+        names = []
+        for issue in hearing["issues"]:
+            names.append(issue["message"])
+        parts.append("; ".join(dict.fromkeys(names)))
+    if not parts:
+        return None
+    return _think_line(show_thoughts, step,
+                       "Услышал с ошибками: " + ", ".join(parts) + ". Понял так: "
+                       + hearing["fixed"])
+
+
+def _with_hearing(action: dict, hearing: dict, show_thoughts: bool, step: int) -> dict:
+    """Дополняет ответ: если были ошибки — показываем, как поняли (без ошибок)."""
+    action = dict(action)
+    thought = _hearing_report(hearing, show_thoughts, step)
+    if thought and "think" not in action:
+        action["think"] = thought
+    elif thought and action.get("think"):
+        action["think"] = thought + " " + action["think"]
+    if hearing.get("changed") and "final" in action:
+        action["final"] = _corrected_prefix(hearing) + str(action["final"])
+    return action
+
+
+def _corrected_prefix(hearing: dict) -> str:
+    """Строка «Понял: «…исправленный текст…»» — чтобы было видно, что ошибки услышаны."""
+    return f"Понял: «{hearing['fixed']}»\n"
+
+
+def _has_real_errors(hearing: dict) -> bool:
+    """Стоит ли отвечать «эхом» — той же фразой, но без ошибок.
+
+    Эхо включается, когда в словах были опечатки (это и есть проверка слуха:
+    «превет, как дила» -> «Привет, как дела.»). Чистую грамматику (заглавная,
+    точка, пробелы) исправляем молча: фраза всё равно разбирается уже без
+    ошибок, а команды вроде «расскажи про космос» должны выполняться, а не
+    возвращаться обратно. Команды-задачи тоже не перехватываем.
+    """
+    if hearing.get("task"):
+        return False
+    if not hearing.get("corrections"):
+        return False
+    task = _task_call(hearing.get("fixed") or "")
+    if task:
+        return False
+    return True
+
+
+def _fix_by_request(text: str, kb: KnowledgeBase, show_thoughts: bool, step: int) -> dict:
+    """«Исправь: превет, как дила» -> исправленный текст с объяснением."""
+    lowered = text.lower()
+    body = text
+    for prefix in ("исправь", "исправить", "проверь", "проверить",
+                   "как пишется", "как правильно", "скажи правильно", "напиши правильно"):
+        if lowered.startswith(prefix):
+            body = text[len(prefix):].strip(" :,-—–\n")
+            break
+    body = _strip_quotes(body) if body else ""
+    if not body:
+        return {"final": "Напиши текст, который проверить: «исправь: превет, как дила»."}
+    checker = _spell_checker(kb)
+    hearing = _hear(body, checker)
+    hearing["task"] = False
+    fixed = hearing["fixed"]
+    lines = [fixed]
+    if hearing["changed"] or hearing["issues"]:
+        lines.append("Понял без ошибок: " + "; ".join(
+            dict.fromkeys(
+                [f"«{c['original']}» -> «{c['fixed']}»" for c in hearing["corrections"]]
+                + [i["message"] for i in hearing["issues"]]
+            )) + ".")
+    else:
+        lines.append("Ошибок не вижу — всё чисто.")
+    thought = _hearing_report(hearing, show_thoughts, step)
+    return _with_thought({"final": "\n".join(lines)}, thought)
+
+
+def _is_hearing_test(text: str) -> bool:
+    """Просьба проверить текст: «исправь …», «проверь …», «как пишется …»."""
+    lowered = (text or "").lower().strip()
+    return lowered.startswith(("исправь", "исправить", "проверь", "проверить",
+                               "как пишется", "как правильно", "скажи правильно",
+                               "напиши правильно"))
+
+
+def _hearing_answer(hearing: dict, kb: KnowledgeBase, show_thoughts: bool, step: int,
+                    state: dict) -> dict:
+    """Ответ «на слух»: та же фраза без ошибок + что именно было не так."""
+    fixed = hearing["fixed"]
+    lines = [fixed]
+    details = []
+    for item in hearing.get("corrections") or []:
+        how = "так пишется" if not item.get("hints") else f"похоже на «{item['hints'][0]}»"
+        details.append(f"«{item['original']}» -> «{item['fixed']}» ({how})")
+    for issue in hearing.get("issues") or []:
+        if issue["rule"] == "missing_final_punctuation" and fixed.rstrip().endswith("."):
+            details.append("добавил точку в конце")
+        elif issue["rule"] == "sentence_capital":
+            details.append("первая буква предложения — заглавная")
+        else:
+            details.append(issue["message"])
+    if details:
+        lines.append("Понял без ошибок: " + "; ".join(dict.fromkeys(details)) + ".")
+    # Если после исправления фраза — утверждение-факт, запоминаем его.
+    if not fixed.strip().endswith("?"):
+        parsed = grammar.parse_statement(fixed)
+        if parsed and not _is_small_talk(fixed) and not _is_task(fixed):
+            kb.add_statement(fixed, source="user", confidence=0.9)
+            kb.save()
+            lines.append(f"Запомнил: {fixed.rstrip('.')}.")
+            return _with_thought({"final": "\n".join(lines)},
+                                 _hearing_report(hearing, show_thoughts, step))
+    # Если после исправления фраза стала вопросом — коротко отвечаем по существу.
+    if fixed.strip().endswith("?"):
+        if "меня зовут" in fixed.lower():
+            name_facts = kb.find_by_object("yes", "user_name")
+            if name_facts:
+                name = name_facts[-1].get("subject_text") or name_facts[-1]["subject"]
+                lines.append(f"Тебя зовут {name}.")
+            else:
+                lines.append("Ты мне ещё не говорил своё имя.")
+            return _with_thought({"final": "\n".join(lines)},
+                                 _hearing_report(hearing, show_thoughts, step))
+        question = grammar.parse_question(fixed)
+        kind = question.get("kind")
+        if kind == "definition":
+            answer = _answer_definition(kb, question.get("subject", ""), state)
+        elif kind in ("knowledge",):
+            answer = _answer_knowledge(kb, question.get("subject", ""), state)
+        elif kind == "where":
+            answer = _answer_where(kb, question, state)
+        elif kind == "can_query":
+            answer = _answer_can(kb, question.get("subject", ""), state)
+        elif kind == "has_query":
+            answer = _answer_has_query(kb, question, state)
+        else:
+            answer = None
+        if answer and "final" in answer:
+            lines.append(str(answer["final"]))
+    thought = _hearing_report(hearing, show_thoughts, step)
+    return _with_thought({"final": "\n".join(lines)}, thought)
+
+
 def _with_thought(action: dict, thought) -> dict:
     if thought and "think" not in action:
         action = dict(action)
@@ -775,12 +1032,14 @@ def _memory_talk(kind: str, text: str, kb: KnowledgeBase, show_thoughts: bool, s
     """Личные факты: имя человека, что любит/не любит. Запоминаем в базу знаний."""
     lowered = text.lower().strip(" .!")
     if kind == "my_name":
-        name = lowered
+        raw = text.strip().rstrip(" .!,?;:")
+        name = ""
         for prefix in ("меня зовут ", "зови меня ", "мое имя ", "моё имя "):
-            if lowered.startswith(prefix):
-                name = lowered[len(prefix):].strip(" .!,-")
+            if raw.lower().startswith(prefix):
+                name = raw[len(prefix):].strip(" .!,?;:")
                 break
-        name = text.strip()[len(text.strip()) - len(name):] if name else name
+        if not name:
+            name = raw
         kb.add(name, "user_name", "yes", source="user", confidence=0.95,
                raw=text, subject_text=name, object_text="имя")
         kb.save()
