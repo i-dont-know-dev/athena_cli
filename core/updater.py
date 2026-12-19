@@ -631,6 +631,47 @@ def apply_plan(root, archive_files: dict, plan: dict) -> list:
     return written
 
 
+def _stage_self_files_for_tests(root, plan: dict) -> dict:
+    """Временно ставит новые run.py / core/updater.py на место старых.
+
+    Нужно, чтобы тесты после установки гонялись против НОВОГО кода: сам
+    апдейтер запускает их в отдельном процессе, а там импортируется файл с
+    диска. Без этого новые тесты падали бы на функциях, которых нет в старом
+    core/updater.py (модуль в текущем процессе остаётся старым).
+    Возвращает {путь: старые байты или None} для отката.
+    """
+    root = Path(root)
+    saved = {}
+    for rel in plan.get("new", []) + plan.get("changed", []):
+        if rel not in SELF_FILES:
+            continue
+        target = root / rel
+        pending = target.with_name(target.name + ".new")
+        if not pending.is_file():
+            continue
+        saved[rel] = target.read_bytes() if target.is_file() else None
+        os.replace(pending, target)
+    return saved
+
+
+def _restore_self_files_after_tests(root, saved: dict) -> None:
+    """Возвращает старые run.py / core/updater.py, а новые — обратно в *.new."""
+    root = Path(root)
+    for rel, old in saved.items():
+        target = root / rel
+        pending = target.with_name(target.name + ".new")
+        new_bytes = target.read_bytes() if target.is_file() else None
+        try:
+            if old is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_bytes(old)
+            if new_bytes is not None:
+                pending.write_bytes(new_bytes)
+        except OSError:
+            pass
+
+
 def verify_installed(root, archive_files: dict, installed: list) -> int:
     """Проверяет sha256 каждого установленного файла на диске. Возвращает число OK."""
     root = Path(root)
@@ -915,6 +956,7 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
 
         test_code = 1
         installed = []
+        staged = {}
         try:
             installed = apply_plan(root, archive_files, plan)
             # После копирования сверяем sha256 каждого установленного файла на диске.
@@ -933,6 +975,9 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
                         print(f"pip install завершился с кодом {code}.")
                 else:
                     print("Зависимости не устанавливались.")
+            # Тесты должны видеть новый updater/run.py, а не старые файлы:
+            # временно подставляем *.new на место до прогона, после — вернём.
+            staged = _stage_self_files_for_tests(root, plan)
             test_code = runner(root)
         except InstallError as exc:
             # Файл не записался или sha256 не совпал — откат и понятное сообщение.
@@ -947,6 +992,8 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
             print(f"Ошибка при обновлении: {exc}")
             log_update(new_sha, f"ошибка при обновлении: {exc!r}")
             test_code = 1
+        finally:
+            _restore_self_files_after_tests(root, staged)
 
         if test_code != 0:
             rollback(root, backup_dir, plan)

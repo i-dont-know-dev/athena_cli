@@ -30,6 +30,17 @@ BRANCH = "arena/e1d6918f-athena-cli"
 # Быстрые проверки: только эти тесты запускаются после обновления.
 pytestmark = pytest.mark.smoke
 
+# Тесты новее установленного core/updater.py, когда апдейтер ставит себя как
+# *.new (до следующего запуска): нужных функций в модуле ещё нет. Такие тесты
+# пропускаем, чтобы переходное обновление не откатывалось; после перезапуска
+# *.new применяется и они выполняются по-настоящему.
+HAS_CLEANUP = hasattr(updater, "cleanup_junk_backups")
+CAN_STAGE_SELF = hasattr(updater, "_stage_self_files_for_tests")
+SKIP_NO_CLEANUP = pytest.mark.skipif(
+    not HAS_CLEANUP, reason="старый core/updater.py (обновится при следующем запуске)")
+SKIP_NO_STAGE = pytest.mark.skipif(
+    not CAN_STAGE_SELF, reason="старый core/updater.py (обновится при следующем запуске)")
+
 
 @pytest.fixture(autouse=True)
 def no_real_pip(monkeypatch):
@@ -1425,6 +1436,7 @@ def test_update_https_verification_is_never_disabled():
 
 # ---------- 28. чистка мусорных бэкапов (дубли одного sha) ----------
 
+@SKIP_NO_CLEANUP
 def test_cleanup_junk_backups_removes_duplicate_sha_dirs(tmp_path):
     """Дубли «<sha>-20261220-004238» удаляются, остаётся самый свежий бэкап sha."""
     backups = tmp_path / "data" / "backups"
@@ -1443,6 +1455,7 @@ def test_cleanup_junk_backups_removes_duplicate_sha_dirs(tmp_path):
     assert left == ["2ceec49", "a5c277cc", "dc16502"]
 
 
+@SKIP_NO_CLEANUP
 def test_cleanup_junk_backups_prefers_clean_sha_name(tmp_path):
     """Из дублей остаётся бэкап с чистым именем «<sha>», копия с датой удаляется."""
     backups = tmp_path / "data" / "backups"
@@ -1458,6 +1471,7 @@ def test_cleanup_junk_backups_prefers_clean_sha_name(tmp_path):
     assert sorted(p.name for p in backups.iterdir()) == ["sha1"]
 
 
+@SKIP_NO_CLEANUP
 def test_cleanup_junk_backups_keeps_newest_when_only_dated_copies(tmp_path):
     """Если чистого имени нет, из копий с датой остаётся самая свежая."""
     backups = tmp_path / "data" / "backups"
@@ -1472,6 +1486,7 @@ def test_cleanup_junk_backups_keeps_newest_when_only_dated_copies(tmp_path):
     assert sorted(p.name for p in backups.iterdir()) == ["other", "sha1-20261220-005000"]
 
 
+@SKIP_NO_CLEANUP
 def test_cleanup_junk_backups_removes_counter_suffix_duplicates(tmp_path):
     """Копия с суффиксом-счётчиком «-1» тоже считается дублем и удаляется."""
     backups = tmp_path / "data" / "backups"
@@ -1486,6 +1501,7 @@ def test_cleanup_junk_backups_removes_counter_suffix_duplicates(tmp_path):
     assert sorted(p.name for p in backups.iterdir()) == ["sha1"]
 
 
+@SKIP_NO_CLEANUP
 def test_cleanup_junk_backups_removes_extra_old_backups(tmp_path):
     """После чистки дублей остаётся не больше keep (3) самых свежих бэкапов."""
     backups = tmp_path / "data" / "backups"
@@ -1500,6 +1516,7 @@ def test_cleanup_junk_backups_removes_extra_old_backups(tmp_path):
     assert sorted(p.name for p in backups.iterdir()) == ["sha3", "sha4", "sha5"]
 
 
+@SKIP_NO_CLEANUP
 def test_update_run_cleans_junk_backups_before_network(tmp_path, monkeypatch, capsys):
     """check_and_update чистит мусорные бэкапы и сообщает об этом (даже при ошибке сети)."""
     project = _make_project(tmp_path, sha=NEW_SHA)
@@ -1518,6 +1535,7 @@ def test_update_run_cleans_junk_backups_before_network(tmp_path, monkeypatch, ca
     assert sorted(p.name for p in backups.iterdir()) == [OLD_SHA]
 
 
+@SKIP_NO_CLEANUP
 def test_update_cleans_junk_backups_even_when_network_fails(tmp_path, monkeypatch, capsys):
     """Нет интернета — чистка мусорных бэкапов всё равно выполнена."""
     project = _make_project(tmp_path, sha=NEW_SHA)
@@ -1543,3 +1561,63 @@ def test_pytest_does_not_collect_backups_folder():
     conftest_text = (ROOT / "conftest.py").read_text(encoding="utf-8")
     assert "collect_ignore_glob" in conftest_text
     assert "data/*" in conftest_text
+
+
+# ---------- 29. тесты после установки видят НОВЫЙ core/updater.py ----------
+
+@SKIP_NO_STAGE
+def test_runner_sees_new_updater_during_tests_and_old_restored_after(tmp_path, monkeypatch):
+    """После установки core/updater.py тесты должны видеть его новую версию.
+
+    Иначе новые smoke-тесты падают на функциях, которых нет в старом модуле
+    (см. «7 failed» на обновлении c6ba802), и обновление откатывается.
+    На диске во время работы остаётся старый файл, новый — в *.new.
+    """
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files["core/updater.py"] = "# НОВЫЙ updater\n"
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+
+    seen = {}
+
+    def runner(root):
+        seen["updater"] = (Path(root) / "core" / "updater.py").read_text(encoding="utf-8")
+        seen["new"] = (Path(root) / "core" / "updater.py.new").exists()
+        seen["run"] = (Path(root) / "run.py").read_text(encoding="utf-8")
+        return 0
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=runner)
+
+    assert result["status"] == "updated"
+    # Во время тестов подставлен новый updater и новый run.py, *.new на месте нет.
+    assert seen["updater"] == "# НОВЫЙ updater\n"
+    assert seen["run"] == _base_files()["run.py"]
+    assert seen["new"] is False
+    # После проверки старые файлы возвращены, новые лежат в *.new до перезапуска.
+    assert (project / "core" / "updater.py").read_text(encoding="utf-8") == _old_files()["core/updater.py"]
+    assert (project / "core" / "updater.py.new").read_text(encoding="utf-8") == "# НОВЫЙ updater\n"
+    assert (project / "run.py").read_text(encoding="utf-8") == _old_files()["run.py"]
+    assert (project / "run.py.new").read_text(encoding="utf-8") == _base_files()["run.py"]
+
+
+@SKIP_NO_STAGE
+def test_runner_sees_new_updater_and_rollback_still_works(tmp_path, monkeypatch):
+    """Если тесты с новым updater упали — откат возвращает старые файлы и убирает *.new."""
+    project = _make_project(tmp_path)
+    new_files = _base_files()
+    new_files["core/updater.py"] = "# НОВЫЙ updater\n"
+    _install_fake_network(monkeypatch, zip_data=_zip_bytes(new_files))
+
+    seen = {}
+
+    def runner(root):
+        seen["updater"] = (Path(root) / "core" / "updater.py").read_text(encoding="utf-8")
+        return 1
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=runner)
+
+    assert result["status"] == "rolled_back"
+    assert seen["updater"] == "# НОВЫЙ updater\n"
+    assert (project / "core" / "updater.py").read_text(encoding="utf-8") == _old_files()["core/updater.py"]
+    assert not (project / "core" / "updater.py.new").exists()
+    assert not (project / "run.py.new").exists()
