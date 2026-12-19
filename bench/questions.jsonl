@@ -1,0 +1,54 @@
+{"question": "реши x+3=11", "expected": "x=8"}
+{"question": "сколько будет 2+2*2", "expected": "6"}
+{"question": "посчитай (3+5)*2", "expected": "16"}
+{"question": "реши 2x=10", "expected": "x=5"}
+{"question": "реши x^2=9", "expected": "x=-3, x=3"}
+{"question": "сколько будет 2^10", "expected": "1024"}
+{"question": "посчитай 10/4", "expected": "5/2"}
+{"question": "реши 3x-7=2", "expected": "x=3"}
+{"question": "реши x^2-5x+6=0", "expected": "x=2, x=3"}
+{"question": "вычисли sqrt(144)", "expected": "12"}
+{"question": "сколько будет 1/2 + 1/3", "expected": "5/6"}
+{"question": "реши 2x+1=x+4", "expected": "x=3"}
+{"question": "реши x/2=5", "expected": "x=10"}
+{"question": "производная x^2+3x", "expected": "2*x + 3"}
+{"question": "посчитай 10 % 3", "expected": "1"}
+{"question": "сколько будет 7*8", "expected": "56"}
+{"question": "реши x+1=x+1", "expected": "решений бесконечно много"}
+{"question": "реши x+1=x+2", "expected": "решений нет"}
+{"question": "вычисли 2+2=4", "expected": "верно"}
+{"question": "реши 5x=45", "expected": "x=9"}
+{"question": "сколько будет 100-37", "expected": "63"}
+{"question": "вычисли 3^4", "expected": "81"}
+{"question": "реши x^2-1=0", "expected": "x=-1, x=1"}
+{"question": "производная x^3", "expected": "3*x^2"}
+{"question": "посчитай 15/3", "expected": "5"}
+{"question": "сколько будет 6*(2+3)", "expected": "30"}
+{"question": "реши 4x+2=10", "expected": "x=2"}
+{"question": "вычисли 2^3+1", "expected": "9"}
+{"question": "производная 5*x^4", "expected": "20*x^3"}
+{"question": "реши x-7=0", "expected": "x=7"}
+{"question": "реши x=3; x+5-6", "expected": "2"}
+{"question": "реши x+5-6, где x=3", "expected": "2"}
+{"question": "реши x=3 x+5-6", "expected": "2"}
+{"question": "сколько будет X+5-6, где x=3", "expected": "2"}
+{"kind": "files", "question": "покажи файлы", "expected": "пусто"}
+{"kind": "files", "question": "создай файл note.txt привет мир", "expected": "записано: note.txt"}
+{"kind": "files", "question": "прочитай файл note.txt", "expected": "привет мир"}
+{"kind": "files", "question": "покажи файлы", "expected": "note.txt"}
+{"kind": "files", "question": "создай файл sub/inner.txt вложенный", "expected": "записано: sub/inner.txt"}
+{"kind": "files", "question": "покажи файлы в папке sub", "expected": "inner.txt"}
+{"kind": "files", "question": "создай файл note.txt новое", "expected": "перезаписано: note.txt", "confirm": true}
+{"kind": "files", "question": "прочитай файл note.txt", "expected": "новое"}
+{"kind": "files", "question": "удали файл sub/inner.txt", "expected": "удалено: sub/inner.txt", "confirm": true}
+{"kind": "files", "question": "прочитай файл ../data/config.json", "expected_contains": "запрещён"}
+{"question": "открой сайт https://example.com/news", "kind": "web", "url": "https://example.com/news", "page": "<html><body><h1>Новости</h1><script>alert(1)</script><p>Сегодня хорошая погода.</p></body></html>", "expected": "Новости\nСегодня хорошая погода."}
+{"question": "прочитай https://example.com/about", "kind": "web", "url": "https://example.com/about", "page": "<div>О проекте &laquo;Athena&raquo;</div><style>.x{color:red}</style>", "expected": "О проекте «Athena»"}
+{"question": "открой сайт http://127.0.0.1/admin", "kind": "web", "url": "http://127.0.0.1/admin", "page": "не должно открыться", "expected_contains": "запрещены"}
+{"question": "открой сайт http://localhost/secret", "kind": "web", "url": "http://localhost/secret", "page": "не должно открыться", "expected_contains": "локальную сеть"}
+{"question": "открой сайт http://192.168.0.1/", "kind": "web", "url": "http://192.168.0.1/", "page": "не должно открыться", "expected_contains": "запрещены"}
+{"question": "открой сайт http://0x7f.0.0.1/", "kind": "web", "url": "http://0x7f.0.0.1/", "page": "не должно открыться", "expected_contains": "запрещены"}
+{"question": "открой сайт file:///etc/passwd", "kind": "web", "page": "не должно открыться", "expected_contains": "только http и https"}
+{"question": "найди в интернете python 3.12 что нового", "kind": "web", "search": "python 3.12 что нового", "html": "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpython%3Fver%3D312\">Python 3.12 — что нового</a><a class=\"result__snippet\" href=\"#\">Обзор нововведений Python 3.12.</a>", "expected_contains": "https://example.com/python?ver=312"}
+{"question": "погугли котики", "kind": "web", "search": "котики", "html": "<a class=\"result__a\" href=\"https://example.com/cats\">Котики</a>", "expected_contains": "1. Котики — https://example.com/cats"}
+{"question": "открой сайт https://example.com/faq", "kind": "web", "url": "https://example.com/faq", "page": "<html><body><nav>Меню</nav><h2>Вопросы</h2><p>Работает без интернета?</p><script>track()</script></body></html>", "expected": "Меню\nВопросы\nРаботает без интернета?"}
