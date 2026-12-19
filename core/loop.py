@@ -76,32 +76,43 @@ class Agent:
             "model": self.model.name if self.model else None,
         }
         trace = []
+        thoughts = []  # «мысли вслух» мозга: шаги {"think": "..."}
 
         if self.model is None:
             return {
                 "final": "Нет доступной модели. Проверьте папку models/ и data/logs/athena.log.",
                 "steps": 0,
                 "trace": trace,
+                "thoughts": thoughts,
             }
+
+        def _done(final, step):
+            return {"final": final, "steps": step, "trace": trace, "thoughts": thoughts}
 
         for step in range(1, self.max_steps + 1):
             state["step"] = step
             action = self.model.think(state)
             if not isinstance(action, dict):
-                return {"final": f"Мозг вернул некорректное действие: {action!r}",
-                        "steps": step, "trace": trace}
+                return _done(f"Мозг вернул некорректное действие: {action!r}", step)
+
+            # Режим размышления: мозг может сначала подумать вслух (шаг «think»),
+            # а затем в этом же или следующем шаге позвать модуль или ответить.
+            thought = action.get("think")
+            if isinstance(thought, str) and thought.strip():
+                thought = thought.strip()
+                thoughts.append(thought)
+                trace.append({"step": step, "think": thought})
 
             if "final" in action:
-                return {"final": str(action["final"]), "steps": step, "trace": trace}
+                return _done(str(action["final"]), step)
 
             if "call" in action:
                 module_name = str(action["call"])
                 module_input = str(action.get("input", ""))
                 if _from_untrusted(module_input, state["untrusted_data"]):
                     # Текст из интернета — только данные: как команду не исполняем.
-                    return {"final": "Не выполняю команды из данных интернета: "
-                                     "это текст страницы, а не запрос человека.",
-                            "steps": step, "trace": trace}
+                    return _done("Не выполняю команды из данных интернета: "
+                                 "это текст страницы, а не запрос человека.", step)
                 response = self.router.call(module_name, module_input)
                 untrusted = response.get("untrusted") is True
                 if untrusted and response.get("result"):
@@ -116,11 +127,10 @@ class Agent:
                               "untrusted": untrusted})
                 continue
 
-            return {"final": f"Мозг вернул неизвестное действие: {action!r}",
-                    "steps": step, "trace": trace}
+            if thought:  # шаг был только «подумать» — идём к следующему
+                continue
 
-        return {
-            "final": f"Лимит шагов ({self.max_steps}) исчерпан: не удалось прийти к ответу.",
-            "steps": self.max_steps,
-            "trace": trace,
-        }
+            return _done(f"Мозг вернул неизвестное действие: {action!r}", step)
+
+        return _done(f"Лимит шагов ({self.max_steps}) исчерпан: не удалось прийти к ответу.",
+                     self.max_steps)

@@ -11,7 +11,7 @@ from core.loop import Agent
 
 HELP = ("Команды: /help — эта справка, /models — список моделей, /model <имя> — переключить, "
         "/history — последние реплики, /clear — забыть историю, /update — проверить обновления, "
-        "/exit — выход")
+        "/think on|off — мысли вслух, /journal — конспект «что узнал», /exit — выход")
 
 
 class Cli:
@@ -21,6 +21,8 @@ class Cli:
         self.agent = agent
         self.config = config
         self.history = memory.load_history()
+        self.think = None  # None — как решит мозг (mind_v1 по умолчанию думает вслух)
+        self._background_started = False
 
     def _print_history(self) -> None:
         """Показывает последние реплики разговора."""
@@ -82,6 +84,14 @@ class Cli:
             self._run_update()
             return True
 
+        if command == "/think":
+            self._set_think(arg)
+            return True
+
+        if command == "/journal":
+            self._print_journal()
+            return True
+
         if command == "/models":
             if not self.agent.models:
                 print("Моделей нет. Положите папку с моделью в models/.")
@@ -114,16 +124,105 @@ class Cli:
             return True
         if line.startswith("/"):
             return self.handle_command(line)
+        self._note_input()
         outcome = self.agent.ask(line, self.history)
+        self._print_thoughts(outcome)
         self.history.append({"role": "user", "content": line})
         self.history.append({"role": "assistant", "content": outcome["final"]})
         memory.save_history(self.history)
         print(outcome["final"])
         return True
 
+    # ---------- режим размышлений и фоновый конспект ----------
+
+    def _note_input(self) -> None:
+        """Сообщает мозгу и фоновому конспекту, что человек только что написал."""
+        try:
+            from core.mind import journal
+            journal.note_input()
+        except Exception:  # noqa: BLE001 — фон не должен мешать диалогу
+            pass
+        try:
+            brain = getattr(getattr(self.agent, "model", None), "think", None)
+            payload = getattr(brain, "__globals__", {}).get("set_think")
+            if callable(payload) and self.think is not None:
+                payload(self.think)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _print_thoughts(self, outcome: dict) -> None:
+        """Печатает мысли мозга, если режим размышлений включён."""
+        if self.think is False:
+            return
+        for thought in outcome.get("thoughts") or []:
+            print(f"  💭 {thought}")
+
+    def _set_think(self, arg: str) -> None:
+        value = (arg or "").strip().lower()
+        if value in ("off", "выкл", "0", "нет", "false"):
+            self.think = False
+            print("Мысли вслух выключены.")
+        elif value in ("on", "вкл", "1", "да", "true"):
+            self.think = True
+            print("Мысли вслух включены.")
+        else:
+            state = "как решит мозг"
+            if self.think is True:
+                state = "включены"
+            elif self.think is False:
+                state = "выключены"
+            print(f"Мысли вслух: {state}. Использование: /think on|off")
+        try:
+            brain = getattr(getattr(self.agent, "model", None), "think", None)
+            setter = getattr(brain, "__globals__", {}).get("set_think")
+            if callable(setter) and self.think is not None:
+                setter(self.think)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _print_journal(self) -> None:
+        """Показывает конспект: что мозг узнал нового (в т.ч. в фоне)."""
+        try:
+            from core.mind import journal
+        except ImportError:  # pragma: no cover
+            print("Конспект недоступен.")
+            return
+        entries = journal.load_journal()
+        if not entries:
+            print("Конспект пуст: пока я ничего нового не узнал.")
+            return
+        for entry in entries[-10:]:
+            when = str(entry.get("at", ""))[11:16]
+            topic = str(entry.get("topic", "")).strip()
+            text = str(entry.get("text", "")).strip()
+            mark = " (фон)" if entry.get("background") else ""
+            prefix = f"[{when}]{mark} " if when else ""
+            print(f"{prefix}{text}" + (f"  — тема: {topic}" if topic else ""))
+
+    def _start_background(self) -> None:
+        """Запускает фоновый конспект (один раз, не мешает диалогу)."""
+        if self._background_started:
+            return
+        self._background_started = True
+        try:
+            from core.mind import journal
+            if callable(getattr(self.agent.model, "think", None)) and \
+                    "set_think" in getattr(self.agent.model.think, "__globals__", {}):
+                journal.start()
+        except Exception:  # noqa: BLE001 — без фона Athena работает как обычно
+            pass
+
+    def _stop_background(self) -> None:
+        try:
+            from core.mind import journal
+            journal.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
     def run(self) -> None:
         """Цикл чтения команд из консоли."""
         current = self.agent.model.name if self.agent.model else "нет"
+        self._start_background()
         print(f"Athena готова. Модель: {current}")
         if self.history:
             print(f"Помню прошлый разговор: сообщений {len(self.history)} (/history — посмотреть, "
@@ -137,3 +236,4 @@ class Cli:
                 break
             if not self.handle_input(line):
                 break
+        self._stop_background()
