@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core import log as athena_log  # noqa: E402
+from core import memory as athena_memory  # noqa: E402
 from core import updater  # noqa: E402
 
 
@@ -75,8 +76,11 @@ def isolated_data(tmp_path, monkeypatch):
     version_path = data_dir / "version.json"
     backups_dir = data_dir / "backups"
     tests_log_path = logs_dir / "update_tests.log"
+    memory_file = data_dir / "memory" / "history.json"
 
     monkeypatch.setattr(athena_log, "LOG_FILE", logs_dir / "athena.log")
+    monkeypatch.setattr(athena_memory, "MEMORY_FILE", memory_file)
+    monkeypatch.setattr(athena_memory, "MEMORY_DIR", memory_file.parent)
     monkeypatch.setattr(updater, "VERSION_FILE", version_path)
     monkeypatch.setattr(updater, "BACKUPS_DIR", backups_dir)
     monkeypatch.setattr(updater, "TESTS_LOG_FILE", tests_log_path)

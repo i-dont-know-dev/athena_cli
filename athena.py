@@ -3,6 +3,7 @@
 
 Запуск: python athena.py            — интерактивный режим
         python athena.py -q "реши x+3=11" — один запрос
+        python athena.py --no-memory    — начать с чистого листа (без data/memory/)
 """
 
 import argparse
@@ -22,7 +23,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Athena — локальный ИИ-агент «мозг + модули»")
     parser.add_argument("-q", "--query", help="выполнить один запрос и выйти")
     parser.add_argument("-m", "--model", help="модель на этот запуск (например rules_v0)")
+    parser.add_argument("--no-memory", action="store_true",
+                        help="не загружать историю разговора из data/memory/")
     args = parser.parse_args()
+
+    if args.no_memory:
+        from core import memory
+
+        memory.clear_history()
 
     config = load_config()
     model_name = args.model or config.get("active_model", "rules_v0")
