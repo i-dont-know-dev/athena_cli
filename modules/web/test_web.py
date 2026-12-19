@@ -36,6 +36,11 @@ PUBLIC_IP = "93.184.216.34"  # example.com, публичный адрес
 
 # ---------- фейковая сеть ----------
 
+# Настоящий _download: нужен фикстуре net (она подменяет _open, а не _download),
+# чтобы после search_env можно было снова скачивать страницы через фейковую сеть.
+_REAL_DOWNLOAD = web_module._download
+
+
 class FakeResponse:
     """Ответ на HTTP-запрос: тело, статус, заголовки."""
 
@@ -99,6 +104,7 @@ def net(monkeypatch):
 
     monkeypatch.setattr(safety, "_getaddrinfo", fake_getaddrinfo)
     monkeypatch.setattr(web_module, "_open", fake.open)
+    monkeypatch.setattr(web_module, "_download", _REAL_DOWNLOAD)
     monkeypatch.setattr(web_module, "LAST_URLS", [])
     return fake
 
@@ -493,11 +499,19 @@ class TimeoutException(FakeDDGSException):
     """Имитация ddgs.exceptions.TimeoutException."""
 
 
+# Порядок бэкендов по умолчанию: тесты не зависят от локального data/config.json
+# (он защищённый и не обновляется вместе с кодом — у пользователя там может
+# остаться старый список с bing).
+DEFAULT_BACKENDS_FOR_TESTS = ["yahoo", "brave", "duckduckgo", "mojeek"]
+
+
 @pytest.fixture
 def search_env(monkeypatch):
-    """Поиск без сети и без пауз: ddgs подменён, бэкенды из конфига по умолчанию."""
+    """Поиск без сети и без пауз: ddgs подменён, бэкенды — порядок по умолчанию."""
     fake = FakeDDGS()
     monkeypatch.setattr(web_module, "_ddgs_module", fake.module)
+    monkeypatch.setattr(web_module, "_configured_backends",
+                        lambda: list(DEFAULT_BACKENDS_FOR_TESTS))
     monkeypatch.setattr(web_module, "SEARCH_TIMES", [])
     monkeypatch.setattr(web_module, "FAILED_BACKENDS", {})
     monkeypatch.setattr(web_module, "LAST_URLS", [])
@@ -507,6 +521,11 @@ def search_env(monkeypatch):
         (socket.AF_INET, socket.SOCK_STREAM, 6, "",
          ("127.0.0.1" if host == "localhost" or host.endswith(".local") else PUBLIC_IP,
           port or 80))])
+
+    def no_real_download(url, *args, **kwargs):
+        raise AssertionError(f"поиск ушёл в настоящую сеть: {url} (нужен wiki_net)")
+
+    monkeypatch.setattr(web_module, "_download", no_real_download)
     monkeypatch.delenv("BRAVE_API_KEY", raising=False)
     return fake
 
@@ -693,8 +712,9 @@ def test_search_skips_localhost_and_private_links(search_env):
     assert web_module.LAST_URLS == ["https://example.com/good"]
 
 
-def test_search_all_links_rejected_is_an_error(search_env):
+def test_search_all_links_rejected_is_an_error(search_env, wiki_net):
     search_env.results = [{"title": "Плохой", "href": "http://127.0.0.1/", "body": ""}]
+    wiki_net.pages[web_module._wikipedia_url("тест")] = FakeResponse("[]")
     response = run("search тест")
     assert response["ok"] is False
     assert "отброшены" in response["error"]
@@ -1072,13 +1092,14 @@ def test_search_all_backends_empty_gives_clear_message(search_env, wiki_net):
     assert "brave: BRAVE_API_KEY не задан, шаг пропущен" in message
 
 
-def test_search_pause_two_seconds_between_backend_attempts(search_env, monkeypatch):
+def test_search_pause_two_seconds_between_backend_attempts(search_env, wiki_net, monkeypatch):
     """Пауза не меньше 2 секунд между попытками бэкендов."""
     sleeps = []
     clock = {"now": 1000.0}
     monkeypatch.setattr(web_module.time, "sleep", lambda seconds: sleeps.append(seconds))
     monkeypatch.setattr(web_module.time, "monotonic", lambda: clock["now"])
     search_env.by_backend = {}  # все пусты
+    wiki_net.pages[web_module._wikipedia_url("тест")] = FakeResponse("[]")
 
     response = run("search тест")
 
@@ -1132,28 +1153,42 @@ def test_failed_backends_are_forgotten_after_ten_minutes(search_env, monkeypatch
     assert "yahoo" not in web_module.FAILED_BACKENDS
 
 
-def test_search_backends_order_comes_from_config(search_env, monkeypatch):
+def test_search_backends_order_comes_from_config(monkeypatch, search_env):
     """Порядок бэкендов берётся из data/config.json -> search.backends."""
-    monkeypatch.setattr(web_module, "load_config",
-                        lambda: {"search": {"backends": ["mojeek", "yahoo"]}})
+    monkeypatch.setattr(web_module, "_configured_backends", lambda: ["mojeek", "yahoo"])
     search_env.by_backend = {"mojeek": [
         {"title": "Mojeek", "href": "https://example.com/m", "body": ""}]}
 
     result = run("search тест")
 
     assert search_env.calls[0]["backend"] == "mojeek"
-    assert web_module._configured_backends() == ["mojeek", "yahoo"]
     assert "Mojeek" in result["result"]
 
 
+def test_configured_backends_reads_real_config_and_falls_back(monkeypatch):
+    """_configured_backends читает load_config().search.backends, иначе DEFAULT_BACKENDS."""
+    monkeypatch.setattr(web_module, "load_config",
+                        lambda: {"search": {"backends": ["mojeek", "yahoo"]}})
+    assert web_module._configured_backends() == ["mojeek", "yahoo"]
+    monkeypatch.setattr(web_module, "load_config", lambda: {})
+    assert web_module._configured_backends() == list(web_module.DEFAULT_BACKENDS)
+    monkeypatch.setattr(web_module, "load_config", lambda: {"search": {"backends": []}})
+    assert web_module._configured_backends() == list(web_module.DEFAULT_BACKENDS)
+
+
 def test_real_config_has_default_backend_order():
-    """В настоящем data/config.json прописан нужный порядок бэкендов."""
-    config = json.loads((ROOT / "data" / "config.json").read_text(encoding="utf-8"))
-    assert config["search"]["backends"] == ["yahoo", "brave", "duckduckgo", "mojeek"]
-    assert list(web_module.DEFAULT_BACKENDS) == config["search"]["backends"]
+    """Порядок по умолчанию: код, DEFAULTS и шаблон data/config.json совпадают.
+
+    Локальный data/config.json не проверяем: он защищённый (не обновляется)
+    и у пользователя может остаться старый список с bing — тогда поиск
+    пропустит bing с заметкой, а не сломается.
+    """
     from core.config import DEFAULTS
 
-    assert DEFAULTS["search"]["backends"] == config["search"]["backends"]
+    expected = ["yahoo", "brave", "duckduckgo", "mojeek"]
+    assert list(web_module.DEFAULT_BACKENDS) == expected
+    assert DEFAULTS["search"]["backends"] == expected
+    assert "bing" not in expected
 
 
 # ---------- URL с кириллицей ----------
@@ -1274,8 +1309,7 @@ def test_search_skips_backends_missing_in_installed_ddgs(search_env, monkeypatch
 
     В конфиге пользователя он ещё может быть — такой бэкенд не запрашиваем.
     """
-    monkeypatch.setattr(web_module, "load_config",
-                        lambda: {"search": {"backends": ["bing", "brave"]}})
+    monkeypatch.setattr(web_module, "_configured_backends", lambda: ["bing", "brave"])
     search_env.by_backend = {
         "brave": [{"title": "Brave тут", "href": "https://example.com/brave", "body": ""}]
     }
