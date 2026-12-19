@@ -3,7 +3,7 @@
 Вход (строка), первое слово — действие:
   "fetch <url>"       — скачать страницу и вернуть очищенный текст (без HTML и скриптов)
   "fetch <номер>"     — повторить недавно открытую страницу (номер из ответа search)
-  "search <запрос>"   — поиск: ddgs (бэкенды из data/config.json: yahoo, bing,
+  "search <запрос>"   — поиск: ddgs (бэкенды из data/config.json: yahoo,
                         brave, duckduckgo, mojeek; бэкенды, которых нет в
                         установленной ddgs, пропускаются), затем Wikipedia API,
                         затем Brave Search API (если задан BRAVE_API_KEY).
@@ -62,7 +62,7 @@ SEARCH_TIMES = []  # моменты последних поисков (time.mono
 MAX_BACKEND_TRIES = 4  # не больше 4 попыток ddgs на один запрос
 # Порядок бэкендов по умолчанию (тот же — в data/config.json). backend="auto" не
 # используем: он выбирает бэкенд случайно.
-DEFAULT_BACKENDS = ("yahoo", "bing", "brave", "duckduckgo", "mojeek")
+DEFAULT_BACKENDS = ("yahoo", "brave", "duckduckgo", "mojeek")
 # Бэкенды ddgs, которые не сработали в этой сессии: {имя: момент неудачи}.
 # Повторно их не пробуем 10 минут.
 FAILED_BACKENDS = {}
@@ -422,7 +422,7 @@ def _ddgs_backend_reason(exc: Exception) -> str:
 
 
 def _search_ddgs(query: str) -> list:
-    """Поиск через ddgs по бэкендам из конфига: yahoo -> bing -> brave -> ...
+    """Поиск через ddgs по бэкендам из конфига: yahoo -> brave -> duckduckgo -> ...
 
     DDGSException("No results found") и результаты только с относительными
     ссылками считаются неудачей — идём к следующему бэкенду. Пауза 2 секунды

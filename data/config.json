@@ -8,7 +8,6 @@
   "search": {
     "backends": [
       "yahoo",
-      "bing",
       "brave",
       "duckduckgo",
       "mojeek"

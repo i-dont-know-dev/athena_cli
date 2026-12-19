@@ -587,12 +587,12 @@ def test_search_empty_query_and_empty_results(search_env, wiki_net):
 
     assert response["ok"] is False
     assert "не дал результатов" in response["error"]
-    # Не больше 4 попыток ddgs за запрос: yahoo, bing, brave, duckduckgo.
+    # Все 4 бэкенда из конфига: yahoo, brave, duckduckgo, mojeek.
     assert [call["backend"] for call in search_env.calls] == [
-        "yahoo", "bing", "brave", "duckduckgo"]
+        "yahoo", "brave", "duckduckgo", "mojeek"]
     assert "ddgs[yahoo]: нет результатов" in response["error"]
     assert "ddgs[duckduckgo]: нет результатов" in response["error"]
-    assert "mojeek" not in response["error"]  # пятый бэкенд не пробовали
+    assert "ddgs[mojeek]: нет результатов" in response["error"]
     assert "wikipedia: пустой ответ" in response["error"]
     assert "brave: BRAVE_API_KEY не задан" in response["error"]
 
@@ -613,8 +613,7 @@ def test_search_ratelimit_falls_back_to_wikipedia(search_env, wiki_net):
     assert lines[1].strip() == "Язык программирования высокого уровня."
     ddgs_line = next(line for line in lines if line.startswith("ddgs: "))
     assert ddgs_line.startswith("ddgs: ddgs[yahoo]: превышен лимит запросов (ratelimit)")
-    assert ddgs_line.endswith("ddgs[duckduckgo]: превышен лимит запросов (ratelimit)")
-    assert "ddgs[mojeek]" not in ddgs_line  # не больше 4 попыток
+    assert ddgs_line.endswith("ddgs[mojeek]: превышен лимит запросов (ratelimit)")
     assert "Источник: wikipedia" in lines
     assert web_module.LAST_URLS == ["https://ru.wikipedia.org/wiki/Python"]
 
@@ -625,11 +624,10 @@ def test_search_ddgs_timeout_falls_back(search_env, wiki_net):
         ["python", ["Python"], ["Язык."], ["https://ru.wikipedia.org/wiki/Python"]]
     ))
     result = run("search python")["result"]
-    assert "ddgs: ddgs[yahoo]: таймаут; ddgs[bing]: таймаут; ddgs[brave]: таймаут; ddgs[duckduckgo]: таймаут" in result
+    assert "ddgs: ddgs[yahoo]: таймаут; ddgs[brave]: таймаут; ddgs[duckduckgo]: таймаут; ddgs[mojeek]: таймаут" in result
     assert "Источник: wikipedia" in result
-    # Не больше 4 попыток ddgs на запрос, пятый бэкенд (mojeek) не пробовали.
     assert [call["backend"] for call in search_env.calls] == [
-        "yahoo", "bing", "brave", "duckduckgo"]
+        "yahoo", "brave", "duckduckgo", "mojeek"]
 
 
 def test_search_ddgs_not_installed(search_env, wiki_net, monkeypatch):
@@ -1033,27 +1031,27 @@ def test_search_yahoo_gives_result_on_first_try(search_env):
     assert web_module.FAILED_BACKENDS == {}
 
 
-def test_search_yahoo_empty_bing_relative_links_then_brave(search_env):
-    """yahoo пуст, bing дал только относительные ссылки -> берём brave."""
+def test_search_yahoo_empty_brave_relative_links_then_duckduckgo(search_env):
+    """yahoo пуст, brave дал только относительные ссылки -> берём duckduckgo."""
     search_env.by_backend = {
-        "bing": [{"title": "Bing относительный", "href": "/go/v1/redirect?url=x",
-                  "body": ""}],
-        "brave": [{"title": "Нормальный результат", "href": "https://example.com/ok",
-                   "body": "Описание."}],
+        "brave": [{"title": "Brave относительный", "href": "/go/v1/redirect?url=x",
+                   "body": ""}],
+        "duckduckgo": [{"title": "Нормальный результат", "href": "https://example.com/ok",
+                        "body": "Описание."}],
     }
 
     response = run("search погода Львов")
 
     assert response["ok"] is True
-    assert [call["backend"] for call in search_env.calls] == ["yahoo", "bing", "brave"]
+    assert [call["backend"] for call in search_env.calls] == ["yahoo", "brave", "duckduckgo"]
     result = response["result"]
     assert "1. Нормальный результат — https://example.com/ok" in result
-    assert "/go/v1/" not in result  # относительные ссылки bing не показываем
+    assert "/go/v1/" not in result  # относительные ссылки не показываем
     assert "ddgs[yahoo]: нет результатов" in result
-    assert "ddgs[bing]: только относительные ссылки" in result
+    assert "ddgs[brave]: только относительные ссылки" in result
     assert "Источник: ddgs" in result
-    # Неудачные бэкенды запомнены в сессии: yahoo и bing.
-    assert set(web_module.FAILED_BACKENDS) == {"yahoo", "bing"}
+    # Неудачные бэкенды запомнены в сессии: yahoo и brave.
+    assert set(web_module.FAILED_BACKENDS) == {"yahoo", "brave"}
 
 
 def test_search_all_backends_empty_gives_clear_message(search_env, wiki_net):
@@ -1068,9 +1066,8 @@ def test_search_all_backends_empty_gives_clear_message(search_env, wiki_net):
     assert response["ok"] is False
     message = response["error"]
     assert message.startswith("поиск не дал результатов:")
-    for backend in ("yahoo", "bing", "brave", "duckduckgo"):
+    for backend in ("yahoo", "brave", "duckduckgo", "mojeek"):
         assert f"ddgs[{backend}]: нет результатов" in message
-    assert "ddgs[mojeek]" not in message  # больше 4 попыток не делаем
     assert "wikipedia: пустой ответ" in message
     assert "brave: BRAVE_API_KEY не задан, шаг пропущен" in message
 
@@ -1085,7 +1082,7 @@ def test_search_pause_two_seconds_between_backend_attempts(search_env, monkeypat
 
     response = run("search тест")
 
-    # Yahoo -> bing -> brave ... между попытками 2 секунды.
+    # Yahoo -> brave -> duckduckgo -> mojeek: между 4 попытками 3 паузы по 2 с.
     assert len(sleeps) == 3  # 4 попытки, 3 паузы
     assert all(2.0 <= value <= web_module.SEARCH_PAUSE + 1 for value in sleeps)
     assert response["ok"] is False
@@ -1096,21 +1093,21 @@ def test_failed_backends_are_remembered_and_not_retried(search_env, monkeypatch)
     clock = {"now": 1000.0}
     monkeypatch.setattr(web_module.time, "monotonic", lambda: clock["now"])
     search_env.by_backend = {
-        "brave": [{"title": "Результат brave", "href": "https://example.com/b", "body": ""}]
+        "duckduckgo": [{"title": "Результат ddg", "href": "https://example.com/b", "body": ""}]
     }
 
     first = run("search раз")
     assert first["ok"] is True
-    assert [call["backend"] for call in search_env.calls] == ["yahoo", "bing", "brave"]
-    assert set(web_module.FAILED_BACKENDS) == {"yahoo", "bing"}
+    assert [call["backend"] for call in search_env.calls] == ["yahoo", "brave", "duckduckgo"]
+    assert set(web_module.FAILED_BACKENDS) == {"yahoo", "brave"}
     assert clock["now"] == 1000.0  # время отмечено текущим monotonic
 
     search_env.calls.clear()
     clock["now"] += 65.0  # прошло больше минуты, но меньше 10
     second = run("search два")
     assert second["ok"] is True
-    # yahoo и bing повторно не пробуем.
-    assert [call["backend"] for call in search_env.calls] == ["brave"]
+    # yahoo и brave повторно не пробуем.
+    assert [call["backend"] for call in search_env.calls] == ["duckduckgo"]
     assert "ddgs[yahoo]: пропущен" in second["result"]
 
 
@@ -1119,11 +1116,11 @@ def test_failed_backends_are_forgotten_after_ten_minutes(search_env, monkeypatch
     clock = {"now": 1000.0}
     monkeypatch.setattr(web_module.time, "monotonic", lambda: clock["now"])
     search_env.by_backend = {
-        "brave": [{"title": "Результат brave", "href": "https://example.com/b", "body": ""}]
+        "duckduckgo": [{"title": "Результат ddg", "href": "https://example.com/b", "body": ""}]
     }
 
     run("search раз")
-    assert set(web_module.FAILED_BACKENDS) == {"yahoo", "bing"}
+    assert set(web_module.FAILED_BACKENDS) == {"yahoo", "brave"}
 
     clock["now"] += web_module.BACKEND_FAIL_TTL + 1  # прошло больше 10 минут
     search_env.calls.clear()
@@ -1152,7 +1149,7 @@ def test_search_backends_order_comes_from_config(search_env, monkeypatch):
 def test_real_config_has_default_backend_order():
     """В настоящем data/config.json прописан нужный порядок бэкендов."""
     config = json.loads((ROOT / "data" / "config.json").read_text(encoding="utf-8"))
-    assert config["search"]["backends"] == ["yahoo", "bing", "brave", "duckduckgo", "mojeek"]
+    assert config["search"]["backends"] == ["yahoo", "brave", "duckduckgo", "mojeek"]
     assert list(web_module.DEFAULT_BACKENDS) == config["search"]["backends"]
     from core.config import DEFAULTS
 
@@ -1273,7 +1270,12 @@ def test_search_fake_ip_vpn_hint_in_reason(search_env, wiki_net, monkeypatch):
 
 
 def test_search_skips_backends_missing_in_installed_ddgs(search_env, monkeypatch):
-    """Бэкенда bing нет в ddgs 9.16.1 (он увёл бы в auto) — пропускаем с заметкой."""
+    """Бэкенда bing нет в ddgs 9.16.1 (он увёл бы в auto) — пропускаем с заметкой.
+
+    В конфиге пользователя он ещё может быть — такой бэкенд не запрашиваем.
+    """
+    monkeypatch.setattr(web_module, "load_config",
+                        lambda: {"search": {"backends": ["bing", "brave"]}})
     search_env.by_backend = {
         "brave": [{"title": "Brave тут", "href": "https://example.com/brave", "body": ""}]
     }

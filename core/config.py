@@ -10,7 +10,7 @@ DEFAULTS = {
     "active_model": "rules_v0",
     "max_steps": 10,
     # Порядок бэкендов поиска (модуль web): backend="auto" не используем — он случайный.
-    "search": {"backends": ["yahoo", "bing", "brave", "duckduckgo", "mojeek"]},
+    "search": {"backends": ["yahoo", "brave", "duckduckgo", "mojeek"]},
 }
 
 
