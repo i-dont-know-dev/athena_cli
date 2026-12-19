@@ -7,6 +7,7 @@
 import importlib.util
 import io
 import json
+import ssl
 import sys
 import zipfile
 from pathlib import Path
@@ -115,9 +116,10 @@ def _install_fake_network(monkeypatch, sha=NEW_SHA, message="Новый комм
     """Подменяет urlopen: API отдаёт sha, архив — zip_data."""
     calls = []
 
-    def fake_urlopen(request, timeout=None):
+    def fake_urlopen(request, timeout=None, context=None):
         url = request.full_url
-        calls.append({"url": url, "headers": dict(request.header_items()), "timeout": timeout})
+        calls.append({"url": url, "headers": dict(request.header_items()), "timeout": timeout,
+                      "context": context})
         if "api.github.com" in url:
             if api_error is not None:
                 raise api_error
@@ -721,7 +723,7 @@ def test_archive_falls_back_to_codeload_on_404(tmp_path, monkeypatch):
     zip_data = _zip_bytes(_base_files())
     urls = []
 
-    def fake_urlopen(request, timeout=None):
+    def fake_urlopen(request, timeout=None, context=None):
         url = request.full_url
         urls.append(url)
         if "api.github.com" in url:
@@ -742,7 +744,7 @@ def test_archive_falls_back_to_codeload_on_404(tmp_path, monkeypatch):
 def test_archive_both_urls_404_fails_cleanly(tmp_path, monkeypatch):
     project = _make_project(tmp_path)
 
-    def fake_urlopen(request, timeout=None):
+    def fake_urlopen(request, timeout=None, context=None):
         url = request.full_url
         if "api.github.com" in url:
             return FakeResponse(json.dumps({"sha": NEW_SHA, "commit": {"message": "m"}}).encode())
@@ -823,7 +825,7 @@ def test_error_without_body_has_no_trailing_noise(tmp_path, monkeypatch, capsys)
 def test_fetch_latest_error_text_format(monkeypatch):
     url = _api_url()
     error = HTTPError(url, 403, "Forbidden", {}, io.BytesIO(json.dumps({"message": "API rate limit exceeded"}).encode()))
-    monkeypatch.setattr(updater, "urlopen", lambda request, timeout=None: (_ for _ in ()).throw(error))
+    monkeypatch.setattr(updater, "urlopen", lambda request, timeout=None, context=None: (_ for _ in ()).throw(error))
 
     with pytest.raises(updater.UpdateError) as info:
         updater.fetch_latest(REPO, BRANCH)
@@ -846,7 +848,7 @@ def test_branch_with_slash_is_percent_encoded_in_request(tmp_path, monkeypatch):
         def __exit__(self, *exc):
             self.close()
 
-    def fake_urlopen(request, timeout=None):
+    def fake_urlopen(request, timeout=None, context=None):
         seen["url"] = request.full_url
         seen["timeout"] = timeout
         seen["accept"] = dict(request.header_items()).get("Accept")
@@ -1341,3 +1343,80 @@ def test_run_pytest_events_ok_then_docs_warning_flow(tmp_path, monkeypatch, caps
     log_text = (project / "data" / "logs" / "update_tests.log").read_text(encoding="utf-8")
     assert "1 passed" in log_text
     assert "test_docs_ok" not in log_text
+
+
+# ---------- 27. HTTPS обновления: системные корни, запасной certifi ----------
+
+def _cert_error():
+    """Такая же ошибка, какую Windows отдаёт при отсутствии корневого сертификата."""
+    return ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+
+
+def test_fetch_latest_retries_once_with_certifi_after_cert_error(monkeypatch):
+    """Ошибка сертификата -> ровно один повтор с системой корней certifi."""
+    url = _api_url()
+    seen = []
+
+    def fake_urlopen(request, timeout=None, context=None):
+        seen.append(context)
+        if len(seen) == 1:
+            raise URLError(_cert_error())
+        return FakeResponse(json.dumps({"sha": OLD_SHA, "commit": {"message": "m"}}).encode())
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+
+    result = updater.fetch_latest(REPO, BRANCH)
+
+    assert result["sha"] == OLD_SHA
+    assert len(seen) == 2
+    # Оба контекста строгие: проверка сертификата и имени хоста не отключена.
+    for context in seen:
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
+    assert seen[1].cert_store_stats()["x509_ca"] > 0  # корни certifi загружены
+
+
+def test_fetch_latest_cert_error_after_certifi_gives_clear_message(monkeypatch):
+    """Обе попытки с ошибкой сертификата -> понятное сообщение, без повторов."""
+    url = _api_url()
+    attempts = []
+
+    def fake_urlopen(request, timeout=None, context=None):
+        attempts.append(context)
+        raise URLError(_cert_error())
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+
+    with pytest.raises(updater.UpdateError) as info:
+        updater.fetch_latest(REPO, BRANCH)
+
+    text = str(info.value)
+    assert len(attempts) == 2  # одна повторная попытка, не больше
+    assert "не удалось проверить сертификат api.github.com" in text
+    assert "certifi" in text and "антивирус" in text
+
+
+def test_fetch_latest_other_errors_do_not_retry_with_certifi(monkeypatch):
+    """Обычная сетевая ошибка — без повтора и без подмены сообщения."""
+    attempts = []
+
+    def fake_urlopen(request, timeout=None, context=None):
+        attempts.append(context)
+        raise URLError("сеть недоступна")
+
+    monkeypatch.setattr(updater, "urlopen", fake_urlopen)
+
+    with pytest.raises(updater.UpdateError) as info:
+        updater.fetch_latest(REPO, BRANCH)
+
+    assert len(attempts) == 1
+    assert "ошибка сети для" in str(info.value)
+
+
+def test_update_https_verification_is_never_disabled():
+    """В core/updater.py нет отключения проверки сертификата."""
+    source = (ROOT / "core" / "updater.py").read_text(encoding="utf-8")
+    for forbidden in ("verify=False", "CERT_NONE", "_create_unverified_context",
+                      "check_hostname=False", "check_hostname = False"):
+        assert forbidden not in source
+    assert "ssl.create_default_context(cafile=certifi.where())" in source

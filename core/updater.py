@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -29,11 +30,16 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 from core import safety
 from core.log import log_event as _log_event
+
+try:  # запасной набор корневых сертификатов (нужен на Windows)
+    import certifi
+except ImportError:  # без certifi работаем только с системным набором
+    certifi = None
 
 log_event = _log_event  # тесты могут подменить updater.log_event
 
@@ -141,6 +147,57 @@ def write_version(root, sha) -> None:
 
 # ---------- сеть ----------
 
+def _strict_context():
+    """Основной контекст: системный набор корневых сертификатов (строгий)."""
+    return ssl.create_default_context()
+
+
+def _certifi_context():
+    """Запасной контекст: корневые сертификаты из certifi (часто нужен на Windows)."""
+    if certifi is None:
+        raise UpdateError("certifi не установлен: pip install -r requirements.txt")
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    """True для ошибки проверки сертификата (urllib заворачивает её в URLError)."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(exc, URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError)
+
+
+def _cert_error_message(url: str) -> str:
+    """Понятное сообщение, если не подошли ни системные корни, ни certifi."""
+    host = urlsplit(url).hostname or url
+    return (f"не удалось проверить сертификат {host}: не подошли ни системные корневые "
+            "сертификаты, ни набор certifi. Возможные причины: антивирус или прокси "
+            "проверяет HTTPS и подменяет сертификат, в системе нет нужного корневого "
+            "сертификата, неверные дата/время на компьютере")
+
+
+def _open_url(request, timeout=TIMEOUT):
+    """urlopen с HTTPS: системные корни, затем ровно один повтор с certifi.
+
+    Проверка сертификата и имени хоста не отключается: оба контекста строгие
+    (CERT_REQUIRED, check_hostname). Для http запрос идёт как раньше.
+    """
+    url = request.full_url
+    if urlsplit(url).scheme.lower() != "https":
+        return urlopen(request, timeout=timeout)
+    try:
+        return urlopen(request, timeout=timeout, context=_strict_context())
+    except Exception as exc:  # noqa: BLE001 — разбираем только ошибку сертификата
+        if not _is_cert_error(exc):
+            raise
+    # Одна повторная попытка с корнями certifi.
+    try:
+        return urlopen(request, timeout=timeout, context=_certifi_context())
+    except Exception as exc:  # noqa: BLE001
+        if _is_cert_error(exc):
+            raise UpdateError(_cert_error_message(url)) from exc
+        raise
+
+
 def commits_url(repo: str, branch: str) -> str:
     """URL проверки версии. Имя ветки кодируется целиком: «/» -> %2F, пробелы и т.п."""
     return f"https://api.github.com/repos/{repo}/commits/{quote(str(branch), safe='')}"
@@ -182,10 +239,12 @@ def fetch_latest(repo: str, branch: str) -> dict:
         "User-Agent": "athena-updater",
     })
     try:
-        with urlopen(request, timeout=TIMEOUT) as response:
+        with _open_url(request, timeout=TIMEOUT) as response:
             raw = response.read()
     except HTTPError as exc:
         raise UpdateError(_http_error_text(exc, url)) from exc
+    except UpdateError:
+        raise
     except (URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", None) or exc
         raise UpdateError(f"ошибка сети для {url}: {reason}") from exc
@@ -225,7 +284,7 @@ def download_archive(repo: str, sha: str, dest_dir, max_bytes=MAX_ARCHIVE_BYTES)
     for url in archive_urls(repo, sha):
         request = Request(url, headers={"User-Agent": "athena-updater"})
         try:
-            with urlopen(request, timeout=TIMEOUT) as response:
+            with _open_url(request, timeout=TIMEOUT) as response:
                 length = _content_length(response)
                 if length is not None and length > max_bytes:
                     raise too_big
@@ -246,6 +305,8 @@ def download_archive(repo: str, sha: str, dest_dir, max_bytes=MAX_ARCHIVE_BYTES)
             if exc.code == 404:
                 continue
             raise last_error from exc
+        except UpdateError as exc:
+            raise UpdateError(f"не удалось скачать архив: {exc}") from exc
         except (URLError, TimeoutError) as exc:
             reason = getattr(exc, "reason", None) or exc
             raise UpdateError(f"не удалось скачать архив: ошибка сети для {url}: {reason}") from exc
