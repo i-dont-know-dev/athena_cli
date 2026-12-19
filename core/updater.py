@@ -509,6 +509,47 @@ def prune_backups(root, keep=KEEP_BACKUPS, protect=None) -> list:
     return removed
 
 
+# Повторный бэкап того же sha получает суффикс «-20261220-004238» (или «-1»).
+DUP_SUFFIX = re.compile(r"(?:-\d{8}-\d{6}(?:-\d+)?|-\d+)$")
+
+
+def _backup_base(name: str) -> str:
+    """Имя бэкапа без суффикса времени: «<sha>-20261220-004238» -> «<sha>»."""
+    return DUP_SUFFIX.sub("", name)
+
+
+def cleanup_junk_backups(root, keep=KEEP_BACKUPS) -> list:
+    """Убирает мусор из data/backups/: дубли бэкапов одного sha и лишние старые.
+
+    Дубли («<sha>-20261220-004238») появляются, когда бэкап того же sha
+    делается повторно: внутри лежат копии test_*.py, и pytest падал на них
+    с «import file mismatch». Оставляем бэкап с чистым именем «<sha>»
+    (или самый свежий, если чистого нет) и не больше keep штук всего.
+    Возвращает список удалённых папок.
+    """
+    backups_root = backups_root_for(root)
+    if not backups_root.is_dir():
+        return []
+    dirs = [p for p in backups_root.iterdir() if p.is_dir()]
+    dirs.sort(key=lambda p: (p.stat().st_mtime_ns, p.name))
+    # Если есть бэкап с чистым именем «<sha>», оставляем его, а копии с
+    # суффиксом времени — мусор. Если чистого нет — остаётся самый свежий.
+    keep_by_base = {}
+    for folder in dirs:
+        base = _backup_base(folder.name)
+        if folder.name == base:
+            keep_by_base[base] = folder
+    for folder in reversed(dirs):
+        keep_by_base.setdefault(_backup_base(folder.name), folder)
+    removed = []
+    for folder in dirs:
+        if folder != keep_by_base[_backup_base(folder.name)]:
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder.name)
+    removed += prune_backups(root, keep=keep)
+    return removed
+
+
 def make_backup(root, old_sha, plan: dict) -> Path:
     """Копирует изменяемые и удаляемые файлы в data/backups/<старый_sha>/."""
     root = Path(root)
@@ -806,6 +847,14 @@ def check_and_update(root=ROOT, auto=False, max_bytes=MAX_ARCHIVE_BYTES,
     confirm = confirm_func or safety.confirm
     runner = runner or _run_pytest
     LAST_TESTS.clear()
+
+    # Аварийная чистка: старые бэкапы-дубли ломали pytest («import file
+    # mismatch» на копиях test_*.py) и занимали место. Делаем до сети, чтобы
+    # чистка прошла даже без интернета.
+    removed = cleanup_junk_backups(root)
+    if removed:
+        print(f"Удалены старые бэкапы: {len(removed)} (data/backups): {_brief_list(removed)}")
+        log_event(f"updater: удалены старые бэкапы: {', '.join(removed)}")
 
     settings = load_settings(root)
     repo, branch = settings["repo"], settings["branch"]

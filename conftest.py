@@ -20,6 +20,11 @@ from core import memory as athena_memory  # noqa: E402
 from core import updater  # noqa: E402
 
 
+# Даже без pytest.ini pytest не должен собирать копии тестов из data/
+# (бэкапы обновлений) и файлы пользователя из workspace/.
+collect_ignore_glob = ["data/*", "workspace/*"]
+
+
 def pytest_configure(config):
     """Регистрирует маркеры, чтобы pytest не ругался на неизвестные."""
     config.addinivalue_line(

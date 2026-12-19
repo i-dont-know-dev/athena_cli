@@ -6,6 +6,7 @@
 
 import importlib.util
 import io
+import os
 import json
 import ssl
 import sys
@@ -1420,3 +1421,125 @@ def test_update_https_verification_is_never_disabled():
                       "check_hostname=False", "check_hostname = False"):
         assert forbidden not in source
     assert "ssl.create_default_context(cafile=certifi.where())" in source
+
+
+# ---------- 28. чистка мусорных бэкапов (дубли одного sha) ----------
+
+def test_cleanup_junk_backups_removes_duplicate_sha_dirs(tmp_path):
+    """Дубли «<sha>-20261220-004238» удаляются, остаётся самый свежий бэкап sha."""
+    backups = tmp_path / "data" / "backups"
+    names = ["a5c277cc-20261220-004238", "a5c277cc", "2ceec49", "dc16502"]
+    for i, name in enumerate(names):
+        folder = backups / name
+        folder.mkdir(parents=True)
+        (folder / "README.md").write_text(name, encoding="utf-8")
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+
+    removed = updater.cleanup_junk_backups(tmp_path, keep=3)
+
+    assert removed == ["a5c277cc-20261220-004238"]
+    left = sorted(p.name for p in backups.iterdir())
+    # Дубль старше свежего a5c277cc — удалён дубль, а не свежий.
+    assert left == ["2ceec49", "a5c277cc", "dc16502"]
+
+
+def test_cleanup_junk_backups_prefers_clean_sha_name(tmp_path):
+    """Из дублей остаётся бэкап с чистым именем «<sha>», копия с датой удаляется."""
+    backups = tmp_path / "data" / "backups"
+    old = backups / "sha1"
+    new = backups / "sha1-20261220-004238"
+    for i, folder in enumerate([old, new]):
+        folder.mkdir(parents=True)
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+
+    removed = updater.cleanup_junk_backups(tmp_path, keep=3)
+
+    assert removed == ["sha1-20261220-004238"]
+    assert sorted(p.name for p in backups.iterdir()) == ["sha1"]
+
+
+def test_cleanup_junk_backups_keeps_newest_when_only_dated_copies(tmp_path):
+    """Если чистого имени нет, из копий с датой остаётся самая свежая."""
+    backups = tmp_path / "data" / "backups"
+    for i, name in enumerate(["sha1-20261220-004238", "sha1-20261220-005000", "other"]):
+        folder = backups / name
+        folder.mkdir(parents=True)
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+
+    removed = updater.cleanup_junk_backups(tmp_path, keep=3)
+
+    assert removed == ["sha1-20261220-004238"]
+    assert sorted(p.name for p in backups.iterdir()) == ["other", "sha1-20261220-005000"]
+
+
+def test_cleanup_junk_backups_removes_counter_suffix_duplicates(tmp_path):
+    """Копия с суффиксом-счётчиком «-1» тоже считается дублем и удаляется."""
+    backups = tmp_path / "data" / "backups"
+    for i, name in enumerate(["sha1", "sha1-1"]):
+        folder = backups / name
+        folder.mkdir(parents=True)
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+
+    removed = updater.cleanup_junk_backups(tmp_path, keep=3)
+
+    assert removed == ["sha1-1"]
+    assert sorted(p.name for p in backups.iterdir()) == ["sha1"]
+
+
+def test_cleanup_junk_backups_removes_extra_old_backups(tmp_path):
+    """После чистки дублей остаётся не больше keep (3) самых свежих бэкапов."""
+    backups = tmp_path / "data" / "backups"
+    for i in range(6):
+        folder = backups / f"sha{i}"
+        folder.mkdir(parents=True)
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+
+    removed = updater.cleanup_junk_backups(tmp_path, keep=3)
+
+    assert sorted(removed) == ["sha0", "sha1", "sha2"]
+    assert sorted(p.name for p in backups.iterdir()) == ["sha3", "sha4", "sha5"]
+
+
+def test_update_run_cleans_junk_backups_before_network(tmp_path, monkeypatch, capsys):
+    """check_and_update чистит мусорные бэкапы и сообщает об этом (даже при ошибке сети)."""
+    project = _make_project(tmp_path, sha=NEW_SHA)
+    backups = project / "data" / "backups"
+    for i, name in enumerate([OLD_SHA, f"{OLD_SHA}-20261220-004238"]):
+        folder = backups / name
+        folder.mkdir(parents=True)
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+    _install_fake_network(monkeypatch, sha=NEW_SHA)
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    out = capsys.readouterr().out
+    assert result["status"] == "no_update"
+    assert f"Удалены старые бэкапы: 1 (data/backups): {OLD_SHA}-20261220-004238" in out
+    assert sorted(p.name for p in backups.iterdir()) == [OLD_SHA]
+
+
+def test_update_cleans_junk_backups_even_when_network_fails(tmp_path, monkeypatch, capsys):
+    """Нет интернета — чистка мусорных бэкапов всё равно выполнена."""
+    project = _make_project(tmp_path, sha=NEW_SHA)
+    backups = project / "data" / "backups"
+    for i, name in enumerate([OLD_SHA, f"{OLD_SHA}-1"]):
+        folder = backups / name
+        folder.mkdir(parents=True)
+        os.utime(folder, (1000 + i * 100, 1000 + i * 100))
+    _install_fake_network(monkeypatch, api_error=URLError("сеть недоступна"))
+
+    result = updater.check_and_update(root=project, confirm_func=_answers(True), runner=lambda r: 0)
+
+    assert result["status"] == "skipped"
+    assert sorted(p.name for p in backups.iterdir()) == [OLD_SHA]
+    assert "Удалены старые бэкапы: 1" in capsys.readouterr().out
+
+
+def test_pytest_does_not_collect_backups_folder():
+    """pytest.ini и conftest.py не дают pytest собирать тесты из data/backups/."""
+    ini = (ROOT / "pytest.ini").read_text(encoding="utf-8")
+    assert "testpaths = core modules interface bench" in ini
+    assert "data" in ini.split("norecursedirs")[1]
+    conftest_text = (ROOT / "conftest.py").read_text(encoding="utf-8")
+    assert "collect_ignore_glob" in conftest_text
+    assert "data/*" in conftest_text
