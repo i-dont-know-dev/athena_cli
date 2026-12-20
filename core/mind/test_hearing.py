@@ -133,26 +133,26 @@ def test_echoes_the_same_phrase_without_typos():
     outcome = _agent().ask("превет, как дила")
     final = outcome["final"]
     assert final.startswith("Привет, как дела.")
-    assert "Понял без ошибок" in final
-    assert "«превет» -> «привет»" in final
-    assert "«дила» -> «дела»" in final
+    assert "Исправил: превет -> привет, дила -> дела." in final
+    # Ответ короткий: сама фраза + одна строка «Исправил», без лекции о пунктуации.
+    assert len(final.splitlines()) == 2
 
 
 def test_think_reports_what_was_misheard():
     outcome = _agent().ask("приыет")
     assert outcome["final"].startswith("Привет")
-    assert any("Услышал с ошибками" in t for t in outcome["thoughts"])
+    assert any("Услышал:" in t and "приыет -> привет" in t for t in outcome["thoughts"])
 
 
 def test_explicit_fix_request():
     outcome = _agent().ask("исправь: превет, как дила")
     assert outcome["final"].startswith("Привет, как дела.")
-    assert "«превет» -> «привет»" in outcome["final"]
+    assert "Исправил: превет -> привет, дила -> дела." in outcome["final"]
 
 
 def test_fix_request_without_errors_says_clean():
     outcome = _agent().ask("исправь: Привет, как дела?")
-    assert "Ошибок не вижу" in outcome["final"]
+    assert "Ошибок нет." in outcome["final"]
 
 
 def test_typo_fact_is_understood_and_remembered():
@@ -228,7 +228,7 @@ def test_typo_in_question_is_echoed_and_answered():
     outcome = agent.ask("Как меня завут?")
     final = outcome["final"]
     assert final.startswith("Как меня зовут?")
-    assert "«завут» -> «зовут»" in final
+    assert "Исправил: завут -> зовут." in final
     assert "Тебя зовут Лев." in final
 
 
@@ -242,7 +242,7 @@ def test_command_with_typo_is_echoed_not_executed():
     # С опечаткой команда возвращается исправленной фразой (это и есть тест слуха).
     outcome = _agent().ask("раскажи про космос")
     assert outcome["final"].startswith("Расскажи про космос.")
-    assert "«раскажи» -> «расскажи»" in outcome["final"]
+    assert "Исправил: раскажи -> расскажи." in outcome["final"]
 
 
 def test_clean_command_is_executed_not_echoed():
@@ -255,3 +255,39 @@ def test_full_sentence_with_several_typos():
     final = outcome["final"]
     assert final.startswith("Привет, как дела.")
     assert "«превет»" not in final
+
+
+# ---------- T9-подход: по частоте слов и по соседям ----------
+
+def test_ambiguous_typo_is_chosen_by_frequency(checker):
+    # «лела» одинаково близко к «дела», «леса», «леша»; T9 выбирает частотное.
+    assert checker.fix_word("лела")["fixed"] == "дела"
+    assert checker.fix_word("дила")["fixed"] == "дела"
+    assert checker.fix_word("кат")["fixed"] == "кот"
+
+
+def test_neighbours_decide_the_ambiguous_word(checker):
+    # «еак» без соседей не трогаем, но рядом с «дела»/«привет» это «как».
+    assert checker.fix_text("еак")["fixed"] == "еак"
+    assert checker.fix_text("еак дела")["fixed"] == "как дела"
+    assert checker.fix_text("привет еак")["fixed"] == "привет как"
+    assert checker.fix_text("привет еак лела")["fixed"] == "привет как дела"
+
+
+def test_t9_phrase_with_several_typos(checker):
+    assert checker.fix_text("пррывет как лела")["fixed"] == "привет как дела"
+    assert checker.fix_text("пррывет еак лела")["fixed"] == "привет как дела"
+    assert checker.fix_text("привет как лела")["fixed"] == "привет как дела"
+    assert checker.fix_text("малако и кат")["fixed"] == "молоко и кот"
+
+
+def test_ngrams_are_loaded(checker):
+    assert ("как", "дела") in checker.bigrams
+    assert checker.unigrams.get("дела", 0) > checker.unigrams.get("леса", 0)
+
+
+def test_short_reply_and_short_thought():
+    outcome = _agent().ask("пррывет еак лела")
+    assert outcome["final"] == "Привет как дела.\nИсправил: пррывет -> привет, еак -> как, лела -> дела."
+    assert any(t.startswith("Услышал:") for t in outcome["thoughts"])
+    assert all("первая буква" not in t for t in outcome["thoughts"])

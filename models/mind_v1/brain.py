@@ -809,24 +809,25 @@ def _hear(text: str, checker: SpellChecker) -> dict:
     }
 
 
+def _short_fixes(hearing: dict) -> str:
+    """«пррывет -> привет, лела -> дела» — только замены слов, без лекций."""
+    return ", ".join(f"{item['original']} -> {item['fixed']}"
+                     for item in hearing.get("corrections") or [])
+
+
 def _hearing_report(hearing: dict, show_thoughts: bool, step: int):
-    """Мысль о том, что услышано с ошибками: что за опечатки и что не так."""
-    if not hearing.get("changed") and not hearing.get("corrections") \
-            and not hearing.get("issues"):
-        return None
-    parts = []
-    for item in hearing.get("corrections") or []:
-        parts.append(f"«{item['original']}» -> «{item['fixed']}»")
-    if hearing.get("issues"):
-        names = []
-        for issue in hearing["issues"]:
-            names.append(issue["message"])
-        parts.append("; ".join(dict.fromkeys(names)))
-    if not parts:
+    """Короткая мысль: что услышал вместо написанного."""
+    fixes = _short_fixes(hearing)
+    if not fixes:
         return None
     return _think_line(show_thoughts, step,
-                       "Услышал с ошибками: " + ", ".join(parts) + ". Понял так: "
-                       + hearing["fixed"])
+                       f"Услышал: «{hearing['fixed']}» ({fixes}).")
+
+
+def _hearing_note(hearing: dict) -> str:
+    """Короткая приписка: «Исправил: превет -> привет, дила -> дела»."""
+    fixes = _short_fixes(hearing)
+    return f"Исправил: {fixes}." if fixes else ""
 
 
 def _with_hearing(action: dict, hearing: dict, show_thoughts: bool, step: int) -> dict:
@@ -837,14 +838,7 @@ def _with_hearing(action: dict, hearing: dict, show_thoughts: bool, step: int) -
         action["think"] = thought
     elif thought and action.get("think"):
         action["think"] = thought + " " + action["think"]
-    if hearing.get("changed") and "final" in action:
-        action["final"] = _corrected_prefix(hearing) + str(action["final"])
     return action
-
-
-def _corrected_prefix(hearing: dict) -> str:
-    """Строка «Понял: «…исправленный текст…»» — чтобы было видно, что ошибки услышаны."""
-    return f"Понял: «{hearing['fixed']}»\n"
 
 
 def _has_real_errors(hearing: dict) -> bool:
@@ -883,14 +877,14 @@ def _fix_by_request(text: str, kb: KnowledgeBase, show_thoughts: bool, step: int
     hearing["task"] = False
     fixed = hearing["fixed"]
     lines = [fixed]
-    if hearing["changed"] or hearing["issues"]:
-        lines.append("Понял без ошибок: " + "; ".join(
-            dict.fromkeys(
-                [f"«{c['original']}» -> «{c['fixed']}»" for c in hearing["corrections"]]
-                + [i["message"] for i in hearing["issues"]]
-            )) + ".")
+    note = _hearing_note(hearing)
+    if note:
+        lines.append(note)
+    elif hearing["issues"]:
+        lines.append("Пунктуация: " + "; ".join(
+            dict.fromkeys(i["message"] for i in hearing["issues"])) + ".")
     else:
-        lines.append("Ошибок не вижу — всё чисто.")
+        lines.append("Ошибок нет.")
     thought = _hearing_report(hearing, show_thoughts, step)
     return _with_thought({"final": "\n".join(lines)}, thought)
 
@@ -908,19 +902,9 @@ def _hearing_answer(hearing: dict, kb: KnowledgeBase, show_thoughts: bool, step:
     """Ответ «на слух»: та же фраза без ошибок + что именно было не так."""
     fixed = hearing["fixed"]
     lines = [fixed]
-    details = []
-    for item in hearing.get("corrections") or []:
-        how = "так пишется" if not item.get("hints") else f"похоже на «{item['hints'][0]}»"
-        details.append(f"«{item['original']}» -> «{item['fixed']}» ({how})")
-    for issue in hearing.get("issues") or []:
-        if issue["rule"] == "missing_final_punctuation" and fixed.rstrip().endswith("."):
-            details.append("добавил точку в конце")
-        elif issue["rule"] == "sentence_capital":
-            details.append("первая буква предложения — заглавная")
-        else:
-            details.append(issue["message"])
-    if details:
-        lines.append("Понял без ошибок: " + "; ".join(dict.fromkeys(details)) + ".")
+    note = _hearing_note(hearing)
+    if note:
+        lines.append(note)
     # Если после исправления фраза — утверждение-факт, запоминаем его.
     if not fixed.strip().endswith("?"):
         parsed = grammar.parse_statement(fixed)

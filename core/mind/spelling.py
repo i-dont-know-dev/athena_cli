@@ -10,6 +10,7 @@
 остаётся как есть, но попадает в «похоже на …», если что-то рядом есть.
 """
 
+import gzip
 import os
 import re
 
@@ -19,6 +20,38 @@ import re
 # рядом: wordlist_ru.txt. Он даёт «обычные» слова, а ручной словарь ниже —
 # то, что чаще всего бывает в живом разговоре и в опечатках.
 WORDLIST_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wordlist_ru.txt")
+
+# Готовая основа словаря (слова, ранг, индекс по длине, частоты) — общая для всех
+# экземпляров: собираем один раз, чтобы каждый вопрос не перечитывал 10 000 слов.
+_BASE_DICT_CACHE = {}
+
+
+def _base_dictionary(wordlist_file: str):
+    """Словарь-основа: (words, wordlist, rank, by_len, unigrams, bigrams)."""
+    if wordlist_file in _BASE_DICT_CACHE:
+        return _BASE_DICT_CACHE[wordlist_file]
+    words = set(_norm(w) for w in BUILTIN_WORDS if w)
+    wordlist = [w for w in load_wordlist(wordlist_file) if w not in COMMON_NAMES]
+    words.update(wordlist)
+    words.difference_update(COMMON_TYPOS.keys())
+    words.update(v for v in COMMON_TYPOS.values() if " " not in v)
+    rank = {}
+    for index, word in enumerate(BUILTIN_WORDS):
+        key = _norm(word)
+        if key and key not in rank:
+            rank[key] = index
+    base = len(BUILTIN_WORDS)
+    for index, word in enumerate(wordlist):
+        key = _norm(word)
+        if key and key not in rank:
+            rank[key] = base + index
+    by_len = {}
+    for word in words:
+        by_len.setdefault(len(word), []).append(word)
+    unigrams, bigrams = load_ngrams()
+    result = (words, wordlist, rank, by_len, unigrams, bigrams)
+    _BASE_DICT_CACHE[wordlist_file] = result
+    return result
 
 
 def load_wordlist(path: str = WORDLIST_FILE) -> list:
@@ -36,6 +69,33 @@ def load_wordlist(path: str = WORDLIST_FILE) -> list:
 
 
 FREQUENT_WORDS = load_wordlist()
+
+# Частоты слов и пар слов из корпуса (русские субтитры, Apache-2.0):
+# ngrams_ru.tsv.gz — «u слово частота» и «b слово1 слово2 частота».
+NGRAMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ngrams_ru.tsv.gz")
+_NGRAMS_CACHE = None
+
+
+def load_ngrams(path: str = NGRAMS_FILE):
+    """Читает частоты слов и пар слов. Возвращает (unigrams, bigrams)."""
+    global _NGRAMS_CACHE
+    if _NGRAMS_CACHE is not None:
+        return _NGRAMS_CACHE
+    unigrams, bigrams = {}, {}
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            for raw in fh:
+                if not raw or raw.startswith("#"):
+                    continue
+                parts = raw.rstrip("\n").split("\t")
+                if len(parts) == 3 and parts[0] == "u":
+                    unigrams[parts[1]] = int(parts[2])
+                elif len(parts) == 4 and parts[0] == "b":
+                    bigrams[(parts[1], parts[2])] = int(parts[3])
+    except (OSError, ValueError):
+        pass
+    _NGRAMS_CACHE = (unigrams, bigrams)
+    return _NGRAMS_CACHE
 
 # Частотные слова русского языка: служебные, бытовые, глаголы, существительные.
 # Слова в нижнем регистре, без ё (ё нормализуется в е при сравнении).
@@ -416,33 +476,16 @@ class SpellChecker:
     """Словарь + исправление опечаток с объяснением («привет» вместо «превет»)."""
 
     def __init__(self, extra_words=None, wordlist_file: str = WORDLIST_FILE):
-        self.words = set(_norm(w) for w in BUILTIN_WORDS if w)
-        self.wordlist = [w for w in load_wordlist(wordlist_file) if w not in COMMON_NAMES]
-        self.words.update(self.wordlist)
-        # «Неправильные» написания не должны считаться словарными словами.
-        self.words.difference_update(COMMON_TYPOS.keys())
-        self.words.update(v for v in COMMON_TYPOS.values() if " " not in v)
-        # Ранг слова: чем раньше оно в словаре, тем оно частотнее.
-        # Живые формы из ручного словаря («зовут», «дела», «будет») важнее
-        # длинного частотного списка: он идёт следом, как общий фон.
-        self.rank = {}
-        for index, word in enumerate(BUILTIN_WORDS):
-            key = _norm(word)
-            if key and key not in self.rank:
-                self.rank[key] = index
-        base = len(BUILTIN_WORDS)
-        for index, word in enumerate(self.wordlist):
-            key = _norm(word)
-            if key and key not in self.rank:
-                self.rank[key] = base + index
-        for word in extra_words or []:
-            self.add_word(word)
-        # Индекс по длине: кандидатов ищем только среди слов близкой длины.
-        self._by_len = {}
-        for word in self.words:
-            self._by_len.setdefault(len(word), []).append(word)
+        base_words, self.wordlist, base_rank, base_by_len, unigrams, bigrams = \
+            _base_dictionary(wordlist_file)
+        self.words = set(base_words)
+        self.rank = dict(base_rank)
+        self.unigrams, self.bigrams = unigrams, bigrams
+        self._by_len = {length: list(items) for length, items in base_by_len.items()}
         self._candidates_cache = {}
         self._fix_cache = {}
+        for word in extra_words or []:
+            self.add_word(word)
 
     # ---------- словарь ----------
 
@@ -640,8 +683,16 @@ class SpellChecker:
         same_last = 0 if candidate[-1:] == word[-1:] else 1
         same_pattern = 0 if self._pattern(candidate) == self._pattern(word) else 1
         length_diff = abs(len(candidate) - len(word))
+        # Частотность из корпуса («дела», «привет») — как в T9: из похожих слов
+        # выбираем то, что реально чаще пишут. Для коротких слов (3 буквы)
+        # важнее первая буква и рисунок, иначе «кат» станет «кит».
+        frequency = -self.unigrams.get(candidate, 0)
         rank = self.rank.get(candidate, 10 ** 6)
-        return (distance, same_first, same_last, same_pattern, length_diff, rank, candidate)
+        if len(word) <= 3:
+            return (distance, same_first, same_last, same_pattern, length_diff,
+                    rank, frequency, candidate)
+        return (distance, same_pattern, length_diff, frequency, same_first,
+                same_last, rank, candidate)
 
     @staticmethod
     def _pattern(word: str) -> str:
@@ -809,7 +860,10 @@ class SpellChecker:
             return {"original": original, "fixed": original, "changed": False,
                     "reason": "", "hints": [c for c, _ in candidates[:3]]}
         if len(candidates) > 1 and candidates[1][1] == best_dist:
-            if not (same_first and same_pattern):
+            best_freq = self.unigrams.get(best, 0)
+            second_freq = self.unigrams.get(candidates[1][0], 0)
+            clearly_common = best_freq >= 20 and best_freq >= 3 * max(1, second_freq)
+            if not (same_first and same_pattern) and not clearly_common:
                 return {"original": original, "fixed": original, "changed": False,
                         "reason": "неоднозначно", "hints": [c for c, _ in candidates[:3]]}
         fixed = self._restore_case(word, best)
@@ -835,6 +889,66 @@ class SpellChecker:
                 out.append(ch)
         return "".join(out)
 
+    def fix_word_context(self, word: str, prev_word: str = "", next_word: str = "",
+                         strict: bool = False) -> dict:
+        """Исправляет слово с оглядкой на соседей (как T9 по фразе).
+
+        Если у слова есть несколько равноблизких кандидатов, выбирается тот,
+        который чаще стоит рядом с предыдущим/следующим словом в корпусе:
+        «привет как лела» -> «дела» (как дела), а не «леса».
+        """
+        result = self.fix_word(word, strict=strict)
+        bare = re.sub(r"^[^\w]+|[^\w]+$", "", word or "")
+        norm_word = _norm(bare)
+        if not norm_word or not _is_cyrillic(norm_word):
+            return result
+        if len(norm_word) <= 3 and result["changed"]:
+            # Короткое слово уже исправлено по словарю («кат» -> «кот») —
+            # соседи его не перебивают, иначе «кат — это …» станет «как — это …».
+            return result
+        if self.known_form(norm_word):
+            # Нормальное слово: соседи ничего не решают, поиск по словарю не нужен.
+            return result
+        candidates = self.candidates(norm_word)
+        if len(candidates) < 2:
+            return result
+        best_dist = candidates[0][1]
+        tied = [c for c, d in candidates if d == best_dist]
+        if len(tied) < 2:
+            return result
+        # Контекст выбирает только из слов того же рисунка гласных/согласных,
+        # чтобы не уйти в другое по форме слово («лела» -> «дела», не «леса»).
+        if len(norm_word) > 3:
+            same_pattern = [c for c in tied if self._pattern(c) == self._pattern(norm_word)]
+            if len(same_pattern) >= 2:
+                tied = same_pattern
+        prev_word = _norm(re.sub(r"^[^\w]+|[^\w]+$", "", prev_word or ""))
+        next_word = _norm(re.sub(r"^[^\w]+|[^\w]+$", "", next_word or ""))
+
+        def score(candidate: str) -> float:
+            total = 0.0
+            if prev_word:
+                count = self.bigrams.get((prev_word, candidate), 0)
+                if count:
+                    total += 1.0 + count ** 0.5
+            if next_word:
+                count = self.bigrams.get((candidate, next_word), 0)
+                if count:
+                    total += 1.0 + count ** 0.5
+            return total
+
+        scored = sorted(tied, key=lambda c: (-score(c), self._candidate_key(norm_word, c, best_dist)))
+        winner = scored[0]
+        if score(winner) <= 0:
+            return result
+        if len(scored) > 1 and score(scored[1]) == score(winner):
+            return result
+        if winner == _norm(result["fixed"]):
+            return result
+        fixed = self._restore_case(bare, winner)
+        return {"original": word, "fixed": fixed, "changed": fixed != word,
+                "reason": "опечатка", "hints": tied[:3]}
+
     def _restore_case(self, original: str, fixed_lower: str) -> str:
         """Сохраняет регистр исходного слова: «Привет» -> «Привет»."""
         if not original:
@@ -848,29 +962,56 @@ class SpellChecker:
     # ---------- фраза ----------
 
     def fix_text(self, text: str) -> dict:
-        """Исправляет опечатки во фразе.
+        """Исправляет опечатки во фразе — в два прохода, как T9 по фразе.
+
+        Первый проход — каждое слово по словарю и частотам. Второй — спорные
+        слова (с несколькими равноблизкими кандидатами) выбираются по соседям:
+        «привет как лела» -> «привет как дела», а не «леса». «еак» без соседей
+        остаётся как есть, рядом с «привет» или «дела» становится «как».
 
         Возвращает {original, fixed, corrections: [{original, fixed, hints}], changed}.
         Слово с заглавной в начале фразы и после точки остаётся с заглавной.
         """
         original = text or ""
-        corrections = []
         tokens = re.split(r"(\s+)", original)
-        out = []
+        # Первый проход: разбираем токены и исправляем слова по словарю.
+        infos = []
+        fixed_words = [""] * len(tokens)
+        results = [None] * len(tokens)
         start_of_sentence = True
-        for token in tokens:
+        for index, token in enumerate(tokens):
             if not token or token.isspace():
-                out.append(token)
+                infos.append(None)
                 continue
-            # Отделяем знаки препинания по краям, чтобы они не мешали слову.
             match = re.match(r"^([^\w\-]*)(.*?)([^\w\-]*)$", token, flags=re.UNICODE)
             prefix, word, suffix = match.group(1), match.group(2), match.group(3)
             if not word:
-                out.append(token)
+                infos.append(("", "", token, False))
                 start_of_sentence = token.rstrip().endswith((".", "!", "?"))
                 continue
-            # В начале предложения заглавная буква — не признак имени собственного.
-            result = self.fix_word(word, strict=start_of_sentence)
+            strict = start_of_sentence
+            result = self.fix_word(word, strict=strict)
+            infos.append((prefix, word, suffix, strict))
+            results[index] = result
+            fixed_words[index] = re.sub(r"^[^\w]+|[^\w]+$", "", result["fixed"])
+            start_of_sentence = suffix.endswith((".", "!", "?"))
+        # Второй проход: спорные слова решаем по уже исправленным соседям.
+        corrections = []
+        out = []
+        for index, token in enumerate(tokens):
+            info = infos[index]
+            if info is None:
+                out.append(token)
+                continue
+            prefix, word, suffix, strict = info
+            if not word:
+                out.append(token)
+                continue
+            prev_word = next((w for w in reversed(fixed_words[:index]) if w), "")
+            next_word = next((w for w in fixed_words[index + 1:] if w), "")
+            result = self.fix_word_context(word, prev_word, next_word, strict=strict)
+            if result is None:
+                result = results[index]
             fixed = result["fixed"]
             if result["changed"]:
                 corrections.append({
@@ -879,7 +1020,6 @@ class SpellChecker:
                     "hints": result["hints"],
                 })
             out.append(prefix + fixed + suffix)
-            start_of_sentence = suffix.endswith((".", "!", "?"))
         fixed_text = "".join(out)
         return {
             "original": original,
